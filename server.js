@@ -401,6 +401,7 @@ const PROMOTION_SAVINGS_PAYMENTS_FILE = path.join(JSON_STORAGE_DIR, 'promotion_s
 const PASSWORD_RESULTS_FILE = path.join(JSON_STORAGE_DIR, 'password_resets.json');
 const NOTIFICATIONS_FILE = path.join(JSON_STORAGE_DIR, 'notifications.json');
 const LIVRAISONS_FILE = path.join(JSON_STORAGE_DIR, 'livraisons.json');
+const LIVREURS_FILE = path.join(JSON_STORAGE_DIR, 'livreurs.json');
 const ensureJSONFilesDir = () => {
   try {
     if (JSON_STORAGE_DIR !== __dirname) {
