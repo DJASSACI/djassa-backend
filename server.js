@@ -6297,25 +6297,25 @@ app.post('/api/livraisons', authenticateToken, async (req, res) => {
       updatedAt: now,
       history: [{ action: 'created', at: now, by: req.user.id }],
     };
-    const assigned = await withAssignmentLock(() => attemptAssignLivreur(livraison));
-    if (assigned) {
-      livraison.status = 'attribuee';
-      livraison.assignedLivreurId = assigned.livreur.id;
-      livraison.assignedAt = now;
-      livraison.history.push({ action: 'assigned', at: now, by: 'system', livreurId: assigned.livreur.id });
-      // marquer livreur indisponible
-      const livreurs = readJSONFile(LIVREURS_FILE);
-      const li = livreurs.findIndex((l) => l.id === assigned.livreur.id);
-      if (li !== -1) { livreurs[li].isAvailable = false; writeJSONFile(LIVREURS_FILE, livreurs); }
-      try { createNotification(assigned.livreur.id, 'livraison_assigned', 'Nouvelle mission', 'Une nouvelle livraison vous a été attribuée.', { livraisonId: livraison.id }, `livraison_assign:${livraison.id}`); } catch (e) {}
-      try { createNotification(req.user.id, 'livraison_created', 'Livraison créée', 'Votre demande de livraison a été créée et attribuée.', { livraisonId: livraison.id }, `livraison_created:${livraison.id}`); } catch (e) {}
-    } else {
-      try { createNotification(req.user.id, 'livraison_created', 'Livraison créée', 'Votre demande de livraison est en attente d’un livreur.', { livraisonId: livraison.id }, `livraison_created:${livraison.id}`); } catch (e) {}
-    }
-    const all = readJSONFile(LIVRAISONS_FILE);
-    all.push(livraison);
-    const ok = writeJSONFile(LIVRAISONS_FILE, all);
-    if (!ok) return res.status(500).json({ error: 'Erreur enregistrement' });
+    await withAssignmentLock(async () => {
+      const assigned = attemptAssignLivreur(livraison);
+      if (assigned) {
+        livraison.status = 'attribuee';
+        livraison.assignedLivreurId = assigned.livreur.id;
+        livraison.assignedAt = now;
+        livraison.history.push({ action: 'assigned', at: now, by: 'system', livreurId: assigned.livreur.id });
+        const livreurs = readJSONFile(LIVREURS_FILE);
+        const li = livreurs.findIndex((l) => l.id === assigned.livreur.id);
+        if (li !== -1) { livreurs[li].isAvailable = false; writeJSONFile(LIVREURS_FILE, livreurs); }
+        try { createNotification(assigned.livreur.id, 'livraison_assigned', 'Nouvelle mission', 'Une nouvelle livraison vous a été attribuée.', { livraisonId: livraison.id }, `livraison_assign:${livraison.id}`); } catch (e) {}
+        try { createNotification(req.user.id, 'livraison_created', 'Livraison créée', 'Votre demande de livraison a été créée et attribuée.', { livraisonId: livraison.id }, `livraison_created:${livraison.id}`); } catch (e) {}
+      } else {
+        try { createNotification(req.user.id, 'livraison_created', 'Livraison créée', 'Votre demande de livraison est en attente d’un livreur.', { livraisonId: livraison.id }, `livraison_created:${livraison.id}`); } catch (e) {}
+      }
+      const all = readJSONFile(LIVRAISONS_FILE);
+      all.push(livraison);
+      writeJSONFile(LIVRAISONS_FILE, all);
+    });
     res.status(201).json({ success: true, livraison });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
@@ -6325,35 +6325,36 @@ app.post('/api/livraisons', authenticateToken, async (req, res) => {
 // Livreur: disponibilité
 app.put('/api/livreurs/availability', authenticateToken, requireLivreur, async (req, res) => {
   try {
-    const available = req.body?.available === true;
-    const livreurs = readJSONFile(LIVREURS_FILE);
-    const idx = livreurs.findIndex((l) => l.userId === req.user.id);
-    if (idx === -1) return res.status(404).json({ error: 'Livreur introuvable' });
-    livreurs[idx].isAvailable = available;
-    livreurs[idx].updatedAt = new Date().toISOString();
-    writeJSONFile(LIVREURS_FILE, livreurs);
-    // tentative d'attribution des livraisons en attente
-    if (available) {
-      const livraisons = readJSONFile(LIVRAISONS_FILE);
-      for (const lv of livraisons) {
-        if (lv.status === 'en_attente_livreur') {
-          const assigned = await withAssignmentLock(() => attemptAssignLivreur(lv));
-          if (assigned && assigned.livreur.id === livreurs[idx].id) {
-            lv.status = 'attribuee';
-            lv.assignedLivreurId = assigned.livreur.id;
-            lv.assignedAt = new Date().toISOString();
-            lv.history = lv.history || [];
-            lv.history.push({ action: 'assigned', at: lv.assignedAt, by: 'system', livreurId: assigned.livreur.id });
-            livreurs[idx].isAvailable = false;
-            writeJSONFile(LIVREURS_FILE, livreurs);
-            writeJSONFile(LIVRAISONS_FILE, livraisons);
-            try { createNotification(assigned.livreur.id, 'livraison_assigned', 'Nouvelle mission', 'Une nouvelle livraison vous a été attribuée.', { livraisonId: lv.id }, `livraison_assign:${lv.id}`); } catch (e) {}
-            break;
+    await withAssignmentLock(async () => {
+      const available = req.body?.available === true;
+      const livreurs = readJSONFile(LIVREURS_FILE);
+      const idx = livreurs.findIndex((l) => l.userId === req.user.id);
+      if (idx === -1) { res.status(404).json({ error: 'Livreur introuvable' }); return; }
+      livreurs[idx].isAvailable = available;
+      livreurs[idx].updatedAt = new Date().toISOString();
+      writeJSONFile(LIVREURS_FILE, livreurs);
+      if (available) {
+        const livraisons = readJSONFile(LIVRAISONS_FILE);
+        for (const lv of livraisons) {
+          if (lv.status === 'en_attente_livreur') {
+            const assigned = attemptAssignLivreur(lv);
+            if (assigned && assigned.livreur.id === livreurs[idx].id) {
+              lv.status = 'attribuee';
+              lv.assignedLivreurId = assigned.livreur.id;
+              lv.assignedAt = new Date().toISOString();
+              lv.history = lv.history || [];
+              lv.history.push({ action: 'assigned', at: lv.assignedAt, by: 'system', livreurId: assigned.livreur.id });
+              livreurs[idx].isAvailable = false;
+              writeJSONFile(LIVREURS_FILE, livreurs);
+              writeJSONFile(LIVRAISONS_FILE, livraisons);
+              try { createNotification(assigned.livreur.id, 'livraison_assigned', 'Nouvelle mission', 'Une nouvelle livraison vous a été attribuée.', { livraisonId: lv.id }, `livraison_assign:${lv.id}`); } catch (e) {}
+              break;
+            }
           }
         }
       }
-    }
-    res.json({ success: true, isAvailable: available });
+      res.json({ success: true, isAvailable: available });
+    });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
   }
