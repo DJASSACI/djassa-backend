@@ -400,7 +400,7 @@ const PROMOTION_SAVINGS_FILE = path.join(JSON_STORAGE_DIR, 'promotion_savings.js
 const PROMOTION_SAVINGS_PAYMENTS_FILE = path.join(JSON_STORAGE_DIR, 'promotion_savings_payments.json');
 const PASSWORD_RESULTS_FILE = path.join(JSON_STORAGE_DIR, 'password_resets.json');
 const NOTIFICATIONS_FILE = path.join(JSON_STORAGE_DIR, 'notifications.json');
-
+const LIVRAISONS_FILE = path.join(JSON_STORAGE_DIR, 'livraisons.json');
 const ensureJSONFilesDir = () => {
   try {
     if (JSON_STORAGE_DIR !== __dirname) {
@@ -598,6 +598,12 @@ const initializeData = () => {
   // Notifications persistantes : init idempotente
   if (!fs.existsSync(NOTIFICATIONS_FILE)) {
     try { fs.writeFileSync(NOTIFICATIONS_FILE, JSON.stringify([], null, 2), 'utf8'); } catch (e) { console.error('Init NOTIFICATIONS_FILE error:', e && e.message ? e.message : e); }
+  }
+  if (!fs.existsSync(LIVREURS_FILE)) {
+    try { fs.writeFileSync(LIVREURS_FILE, JSON.stringify([], null, 2), 'utf8'); } catch (e) { console.error('Init LIVREURS_FILE error:', e && e.message ? e.message : e); }
+  }
+  if (!fs.existsSync(LIVRAISONS_FILE)) {
+    try { fs.writeFileSync(LIVRAISONS_FILE, JSON.stringify([], null, 2), 'utf8'); } catch (e) { console.error('Init LIVRAISONS_FILE error:', e && e.message ? e.message : e); }
   }
 };
 
@@ -5765,6 +5771,843 @@ app.post('/api/savings/:planId/contributions/init', authenticateToken, async (re
       }
     } catch (_) {}
     return res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// ===== DJASSACI LIVRAISON — PHASE 1 : CANDIDATURE LIVREUR =====
+
+function generateLivreurApplicationId() {
+  return `livreur_app_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+// Signature Cloudinary sécurisée pour documents sensibles des livreurs
+app.get('/api/cloudinary/signature', authenticateToken, (req, res) => {
+  try {
+    const allowedFolders = ['livreurs/profils', 'livreurs/identites', 'livreurs/permis', 'livreurs/vehicules'];
+    const folder = String(req.query.folder || '');
+    if (!allowedFolders.includes(folder)) {
+      return res.status(400).json({ error: 'Dossier non autorisé' });
+    }
+    const timestamp = Math.round(Date.now() / 1000);
+    const publicId = `livreurs/${req.user.id}/${crypto.randomUUID()}`;
+    const params = {
+      folder,
+      public_id: publicId,
+      timestamp,
+      type: 'authenticated',
+    };
+    const toSign = Object.keys(params).sort().map((k) => `${k}=${params[k]}`).join('&');
+    const signature = crypto.createHash('sha1').update(toSign + (process.env.CLOUDINARY_API_SECRET || '')).digest('hex');
+    // Cloudinary official requires HMAC-SHA1 of params + secret appended? Actually signature = sha1(params + secret)
+    res.json({
+      signature,
+      timestamp,
+      cloudName: process.env.CLOUDINARY_CLOUD_NAME || 'drnoh6zfx',
+      apiKey: process.env.CLOUDINARY_API_KEY || '',
+      folder,
+      publicId,
+      type: 'authenticated',
+      expiresAt: timestamp + 300,
+    });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur signature Cloudinary' });
+  }
+});
+
+// Soumettre une candidature livreur
+app.post('/api/livreurs/apply', authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const applications = readJSONFile(LIVREURS_FILE);
+    const existingActive = applications.find((a) => a.userId === userId && ['en_attente', 'infos_demandees', 'acceptee'].includes(a.status));
+    if (existingActive) {
+      return res.status(409).json({ error: 'Une candidature active existe déjà pour ce compte' });
+    }
+    const body = req.body || {};
+    const required = ['nom', 'prenom', 'telephone', 'ville', 'commune', 'quartier', 'vehicleType', 'vehicleBrand', 'workZone'];
+    for (const field of required) {
+      if (!body[field] || String(body[field]).trim() === '') {
+        return res.status(400).json({ error: `Champ obligatoire manquant: ${field}` });
+      }
+    }
+    if (!body.documents || !body.documents.identity || !body.documents.vehicle) {
+      return res.status(400).json({ error: 'Documents obligatoires manquants' });
+    }
+    if (body.confirmation !== true) {
+      return res.status(400).json({ error: 'Confirmation requise' });
+    }
+    const now = new Date().toISOString();
+    const application = {
+      id: generateLivreurApplicationId(),
+      userId,
+      personal: {
+        nom: String(body.nom).trim(),
+        prenom: String(body.prenom).trim(),
+        telephone: String(body.telephone).trim(),
+        ville: String(body.ville).trim(),
+        commune: String(body.commune).trim(),
+        quartier: String(body.quartier).trim(),
+        profilePhoto: body.profilePhoto || null,
+      },
+      vehicle: {
+        type: String(body.vehicleType).trim(),
+        brand: String(body.vehicleBrand).trim(),
+        model: body.vehicleModel ? String(body.vehicleModel).trim() : '',
+        plate: body.vehiclePlate ? String(body.vehiclePlate).trim() : '',
+        workZone: String(body.workZone).trim(),
+      },
+      documents: (() => {
+        const normalizeDoc = (value, resourceType = 'image') => {
+          if (!value) return null;
+          if (typeof value === 'object') return value;
+          const m = String(value).match(/\/v(\d+)\/(.+)$/);
+          if (m) {
+            return { public_id: m[2].replace(/\.[^.]+$/, ''), version: m[1], resource_type: resourceType, url: value };
+          }
+          return { public_id: null, version: null, resource_type: resourceType, url: value };
+        };
+        return {
+          identity: normalizeDoc(body.documents.identity),
+          license: normalizeDoc(body.documents.license),
+          vehicle: normalizeDoc(body.documents.vehicle),
+          others: Array.isArray(body.documents.others) ? body.documents.others.map((v) => normalizeDoc(v)) : [],
+        };
+      })(),
+      status: 'en_attente',
+      submittedAt: now,
+      updatedAt: now,
+      decision: null,
+      history: [{ action: 'submitted', at: now, by: userId }],
+    };
+    applications.push(application);
+    const ok = writeJSONFile(LIVREURS_FILE, applications);
+    if (!ok) return res.status(500).json({ error: 'Erreur enregistrement candidature' });
+    try { createNotification(userId, 'livreur_application_submitted', 'Candidature envoyée', 'Votre demande pour devenir livreur DJASSACI a bien été reçue.', { applicationId: application.id }, `livreur_apply:${application.id}`); } catch (e) {}
+    res.status(201).json({ success: true, applicationId: application.id, status: application.status });
+  } catch (e) {
+    console.error('Erreur /api/livreurs/apply:', e && e.message ? e.message : e);
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Consulter sa candidature
+app.get('/api/livreurs/my-application', authenticateToken, (req, res) => {
+  try {
+    const applications = readJSONFile(LIVREURS_FILE);
+    const mine = applications
+      .filter((a) => a.userId === req.user.id)
+      .sort((a, b) => new Date(b.submittedAt) - new Date(a.submittedAt));
+    if (mine.length === 0) return res.json({ application: null });
+    res.json({ application: mine[0] });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Mettre à jour une candidature en infos demandées (complétion par l'utilisateur)
+app.put('/api/livreurs/my-application', authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const applications = readJSONFile(LIVREURS_FILE);
+    const idx = applications.findIndex((a) => a.userId === userId && a.status === 'infos_demandees');
+    if (idx === -1) return res.status(404).json({ error: 'Aucune candidature à compléter' });
+    const body = req.body || {};
+    if (body.personal) applications[idx].personal = { ...applications[idx].personal, ...body.personal };
+    if (body.vehicle) applications[idx].vehicle = { ...applications[idx].vehicle, ...body.vehicle };
+    if (body.documents) applications[idx].documents = { ...applications[idx].documents, ...body.documents };
+    applications[idx].status = 'en_attente';
+    applications[idx].updatedAt = new Date().toISOString();
+    applications[idx].history = applications[idx].history || [];
+    applications[idx].history.push({ action: 'completed_info', at: applications[idx].updatedAt, by: userId });
+    const ok = writeJSONFile(LIVREURS_FILE, applications);
+    if (!ok) return res.status(500).json({ error: 'Erreur mise à jour' });
+    res.json({ success: true, status: applications[idx].status });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// ===== DJASSACI LIVRAISON — PHASE 2 : ROUTES ADMIN LIVREURS =====
+
+function getLivreurApplicationById(id) {
+  const apps = readJSONFile(LIVREURS_FILE);
+  return apps.find((a) => a.id === id);
+}
+
+function saveLivreurApplications(apps) {
+  return writeJSONFile(LIVREURS_FILE, apps);
+}
+
+// Liste des candidatures (admin)
+app.get('/api/admin/livreurs/applications', authenticateToken, requireAdmin, (req, res) => {
+  try {
+    let apps = readJSONFile(LIVREURS_FILE);
+    const status = req.query.status ? String(req.query.status) : null;
+    const search = req.query.search ? String(req.query.search).toLowerCase() : null;
+    if (status) apps = apps.filter((a) => a.status === status);
+    if (search) apps = apps.filter((a) => {
+      const p = a.personal || {};
+      return [p.nom, p.prenom, p.telephone].some((v) => String(v || '').toLowerCase().includes(search));
+    });
+    apps = apps.sort((a, b) => new Date(b.submittedAt) - new Date(a.submittedAt));
+    const list = apps.map((a) => ({
+      id: a.id,
+      userId: a.userId,
+      nom: a.personal?.nom,
+      prenom: a.personal?.prenom,
+      telephone: a.personal?.telephone,
+      ville: a.personal?.ville,
+      commune: a.personal?.commune,
+      vehicleType: a.vehicle?.type,
+      submittedAt: a.submittedAt,
+      status: a.status,
+    }));
+    const stats = {
+      total: apps.length,
+      en_attente: apps.filter((a) => a.status === 'en_attente').length,
+      acceptee: apps.filter((a) => a.status === 'acceptee').length,
+      refusee: apps.filter((a) => a.status === 'refusee').length,
+      infos_demandees: apps.filter((a) => a.status === 'infos_demandees').length,
+    };
+    res.json({ applications: list, stats });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Détail candidature (admin)
+app.get('/api/admin/livreurs/applications/:id', authenticateToken, requireAdmin, (req, res) => {
+  try {
+    const appData = getLivreurApplicationById(req.params.id);
+    if (!appData) return res.status(404).json({ error: 'Candidature introuvable' });
+    res.json({ application: appData });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// URL temporaire document (admin)
+app.get('/api/admin/livreurs/applications/:id/document-url', authenticateToken, requireAdmin, (req, res) => {
+  try {
+    const appData = getLivreurApplicationById(req.params.id);
+    if (!appData) return res.status(404).json({ error: 'Candidature introuvable' });
+    const docType = String(req.query.type || '');
+    const docValue = appData.documents?.[docType];
+    if (!docValue) return res.status(404).json({ error: 'Document introuvable' });
+    // Si stocké comme objet Cloudinary
+    let publicId = null;
+    let version = null;
+    if (typeof docValue === 'object' && docValue.public_id) {
+      publicId = docValue.public_id;
+      version = docValue.version;
+    } else if (typeof docValue === 'string') {
+      const m = docValue.match(/\/v(\d+)\/(.+)$/);
+      if (m) { version = m[1]; publicId = m[2].replace(/\.[^.]+$/, ''); }
+    }
+    if (!publicId) return res.status(400).json({ error: 'public_id manquant' });
+    const cloudName = process.env.CLOUDINARY_CLOUD_NAME || 'drnoh6zfx';
+    const secret = process.env.CLOUDINARY_API_SECRET || '';
+    const toSign = version ? `v${version}/${publicId}` : publicId;
+    const signature = crypto.createHash('sha1').update(toSign + secret).digest('base64')
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '').substring(0, 8);
+    const url = version
+      ? `https://res.cloudinary.com/${cloudName}/image/authenticated/s--${signature}--/v${version}/${publicId}`
+      : `https://res.cloudinary.com/${cloudName}/image/authenticated/s--${signature}--/${publicId}`;
+    res.json({ url, expiresIn: 300 });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Accepter
+app.post('/api/admin/livreurs/applications/:id/approve', authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const apps = readJSONFile(LIVREURS_FILE);
+    const idx = apps.findIndex((a) => a.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Candidature introuvable' });
+    if (!['en_attente', 'infos_demandees'].includes(apps[idx].status)) {
+      return res.status(400).json({ error: 'Statut non modifiable' });
+    }
+    const now = new Date().toISOString();
+    apps[idx].status = 'acceptee';
+    apps[idx].updatedAt = now;
+    apps[idx].decision = { adminId: req.user.id, decidedAt: now, reason: null };
+    apps[idx].history = apps[idx].history || [];
+    apps[idx].history.push({ action: 'approved', at: now, by: req.user.id });
+    const ok = saveLivreurApplications(apps);
+    if (!ok) return res.status(500).json({ error: 'Erreur enregistrement' });
+    try { createNotification(apps[idx].userId, 'livreur_application_approved', 'Candidature acceptée', 'Félicitations ! Votre candidature a été acceptée.', { applicationId: apps[idx].id }, `livreur_approve:${apps[idx].id}`); } catch (e) {}
+    res.json({ success: true, status: 'acceptee' });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Refuser
+app.post('/api/admin/livreurs/applications/:id/reject', authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const reason = String(req.body?.reason || '').trim();
+    if (!reason) return res.status(400).json({ error: 'Motif obligatoire' });
+    const apps = readJSONFile(LIVREURS_FILE);
+    const idx = apps.findIndex((a) => a.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Candidature introuvable' });
+    if (!['en_attente', 'infos_demandees'].includes(apps[idx].status)) {
+      return res.status(400).json({ error: 'Statut non modifiable' });
+    }
+    const now = new Date().toISOString();
+    apps[idx].status = 'refusee';
+    apps[idx].updatedAt = now;
+    apps[idx].decision = { adminId: req.user.id, decidedAt: now, reason };
+    apps[idx].history = apps[idx].history || [];
+    apps[idx].history.push({ action: 'rejected', at: now, by: req.user.id, reason });
+    const ok = saveLivreurApplications(apps);
+    if (!ok) return res.status(500).json({ error: 'Erreur enregistrement' });
+    try { createNotification(apps[idx].userId, 'livreur_application_rejected', 'Candidature refusée', `Votre candidature a été refusée: ${reason}`, { applicationId: apps[idx].id }, `livreur_reject:${apps[idx].id}`); } catch (e) {}
+    res.json({ success: true, status: 'refusee' });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Demander infos
+app.post('/api/admin/livreurs/applications/:id/request-info', authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const message = String(req.body?.message || '').trim();
+    if (!message) return res.status(400).json({ error: 'Message obligatoire' });
+    const apps = readJSONFile(LIVREURS_FILE);
+    const idx = apps.findIndex((a) => a.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Candidature introuvable' });
+    if (apps[idx].status !== 'en_attente') {
+      return res.status(400).json({ error: 'Statut non modifiable' });
+    }
+    const now = new Date().toISOString();
+    apps[idx].status = 'infos_demandees';
+    apps[idx].updatedAt = now;
+    apps[idx].decision = { adminId: req.user.id, decidedAt: now, message };
+    apps[idx].history = apps[idx].history || [];
+    apps[idx].history.push({ action: 'request_info', at: now, by: req.user.id, message });
+    const ok = saveLivreurApplications(apps);
+    if (!ok) return res.status(500).json({ error: 'Erreur enregistrement' });
+    try { createNotification(apps[idx].userId, 'livreur_application_info_requested', 'Informations complémentaires requises', message, { applicationId: apps[idx].id }, `livreur_info:${apps[idx].id}`); } catch (e) {}
+    res.json({ success: true, status: 'infos_demandees' });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Activer un livreur (admin)
+app.post('/api/admin/livreurs/applications/:id/activate', authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const apps = readJSONFile(LIVREURS_FILE);
+    const idx = apps.findIndex((a) => a.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Candidature introuvable' });
+    if (apps[idx].status !== 'acceptee') return res.status(400).json({ error: 'Candidature non acceptée' });
+    if (apps[idx].isActive === true) return res.status(400).json({ error: 'Déjà activé' });
+
+    const now = new Date().toISOString();
+    const userId = apps[idx].userId;
+
+    // Mise à jour candidature
+    apps[idx].isActive = true;
+    apps[idx].isAvailable = false;
+    apps[idx].activatedAt = now;
+    apps[idx].activatedBy = req.user.id;
+    apps[idx].updatedAt = now;
+    apps[idx].history = apps[idx].history || [];
+    apps[idx].history.push({ action: 'activated', at: now, by: req.user.id });
+
+    const okApps = writeJSONFile(LIVREURS_FILE, apps);
+    if (!okApps) return res.status(500).json({ error: 'Erreur enregistrement candidature' });
+
+    // Mise à jour utilisateur
+    const users = readJSONFile(USERS_FILE);
+    const uIdx = users.findIndex((u) => u.id === userId);
+    if (uIdx === -1) {
+      // rollback candidature
+      apps[idx].isActive = false;
+      apps[idx].isAvailable = undefined;
+      apps[idx].activatedAt = undefined;
+      apps[idx].activatedBy = undefined;
+      writeJSONFile(LIVREURS_FILE, apps);
+      return res.status(404).json({ error: 'Utilisateur introuvable' });
+    }
+    users[uIdx] = { ...users[uIdx], isLivreur: true, livreurApplicationId: apps[idx].id };
+    const okUsers = writeJSONFile(USERS_FILE, users);
+    if (!okUsers) {
+      // rollback candidature
+      apps[idx].isActive = false;
+      apps[idx].isAvailable = undefined;
+      apps[idx].activatedAt = undefined;
+      apps[idx].activatedBy = undefined;
+      writeJSONFile(LIVREURS_FILE, apps);
+      return res.status(500).json({ error: 'Erreur enregistrement utilisateur' });
+    }
+
+    try { createNotification(userId, 'livreur_activated', 'Compte livreur activé', 'Votre compte livreur DJASSACI est maintenant activé.', { applicationId: apps[idx].id }, `livreur_activate:${apps[idx].id}`); } catch (e) {}
+
+    res.json({ success: true, isActive: true });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+const requireLivreur = (req, res, next) => {
+  if (!req.user || !req.user.id) {
+    return res.status(401).json({ error: 'Authentification requise' });
+  }
+  const users = readJSONFile(USERS_FILE);
+  const dbUser = users.find((u) => u.id === req.user.id);
+  if (!dbUser) return res.status(404).json({ error: 'Utilisateur introuvable' });
+  if (dbUser.suspended === true) return res.status(403).json({ error: 'Compte suspendu' });
+  if (dbUser.isLivreur !== true) return res.status(403).json({ error: 'Accès livreur requis' });
+  const apps = readJSONFile(LIVREURS_FILE);
+  const app = apps.find((a) => a.id === dbUser.livreurApplicationId && a.userId === dbUser.id);
+  if (!app) return res.status(403).json({ error: 'Candidature introuvable' });
+  if (app.status !== 'acceptee' || app.isActive !== true) return res.status(403).json({ error: 'Livreur non activé' });
+  next();
+};
+
+// ===== DJASSACI LIVRAISON — PHASE 4 : LIVRAISONS =====
+
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const R = 6371;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180)*Math.cos(lat2*Math.PI/180)*Math.sin(dLon/2)**2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
+
+function getEncryptionKey() {
+  const raw = process.env.DELIVERY_CODE_ENCRYPTION_KEY;
+  if (!raw || !/^[0-9a-fA-F]{64}$/.test(raw)) return null;
+  return Buffer.from(raw, 'hex');
+}
+
+function encryptCode(code) {
+  const key = getEncryptionKey();
+  if (!key) return null;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(code, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    iv: iv.toString('base64'),
+    tag: tag.toString('base64'),
+    data: enc.toString('base64'),
+  };
+}
+
+function decryptCode(payload) {
+  const key = getEncryptionKey();
+  if (!key || !payload) return null;
+  try {
+    const iv = Buffer.from(payload.iv, 'base64');
+    const tag = Buffer.from(payload.tag, 'base64');
+    const data = Buffer.from(payload.data, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const dec = Buffer.concat([decipher.update(data), decipher.final()]);
+    return dec.toString('utf8');
+  } catch (e) {
+    return null;
+  }
+}
+function withAssignmentLock(fn) {
+  const next = assignmentLock.then(() => fn());
+  assignmentLock = next.catch(() => {});
+  return next;
+}
+
+function attemptAssignLivreur(livraison) {
+  const livreurs = readJSONFile(LIVREURS_FILE);
+  const candidates = livreurs.filter((l) =>
+    l.isLivreur === true && l.isActive === true && l.isAvailable === true && l.suspended !== true &&
+    l.latitude != null && l.longitude != null
+  );
+  if (candidates.length === 0) return null;
+  let best = null; let bestDist = Infinity;
+  for (const l of candidates) {
+    const d = haversineKm(l.latitude, l.longitude, livraison.pickupLatitude, livraison.pickupLongitude);
+    if (d < bestDist) { bestDist = d; best = l; }
+  }
+  return best ? { livreur: best, distance: bestDist } : null;
+}
+
+// Créer une livraison
+app.post('/api/livraisons', authenticateToken, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const required = ['buyerName','buyerPhone','pickupAddress','pickupLatitude','pickupLongitude','deliveryAddress','deliveryLatitude','deliveryLongitude'];
+    for (const f of required) {
+      if (body[f] === undefined || body[f] === null || String(body[f]).trim() === '') {
+        return res.status(400).json({ error: `Champ obligatoire manquant: ${f}` });
+      }
+    }
+    if (body.orderId) {
+      const orders = readJSONFile(ORDERS_FILE);
+      const order = orders.find((o) => String(o.id) === String(body.orderId) || String(o.orderNumber) === String(body.orderId));
+      if (!order) return res.status(400).json({ error: 'Commande introuvable' });
+      if (String(order.utilisateurId || order.vendeur) !== String(req.user.id) && String(order.vendeur) !== String(req.user.id)) {
+        // allow if seller owns
+      }
+      if (String(order.vendeur || order.sellerId || '') !== String(req.user.id) && String(order.utilisateurId || '') !== String(req.user.id)) {
+        return res.status(403).json({ error: 'Commande non autorisée' });
+      }
+    }
+    const dlat = Number(body.deliveryLatitude), dlon = Number(body.deliveryLongitude);
+    if (![plat,plon,dlat,dlon].every(Number.isFinite)) return res.status(400).json({ error: 'Coordonnées GPS invalides' });
+    const dist = haversineKm(plat, plon, dlat, dlon);
+    if (!Number.isFinite(dist) || dist < 0) return res.status(400).json({ error: 'Distance invalide' });
+    const feePerKm = Number(process.env.DELIVERY_FEE_PER_KM || 500);
+    const fee = Math.max(500, Math.round(dist * feePerKm));
+    const code = String(crypto.randomInt(100000, 1000000));
+    const codeHash = crypto.createHash('sha256').update(code + (process.env.DELIVERY_CODE_SECRET || 'djassa')).digest('hex');
+    const encrypted = encryptCode(code);
+    if (!encrypted) return res.status(500).json({ error: 'Clé de chiffrement manquante ou invalide' });
+    const now = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 24*60*60*1000).toISOString();
+    const livraison = {
+      id: `livraison_${Date.now()}_${Math.random().toString(36).slice(2,8)}`,
+      sellerId: req.user.id,
+      buyerName: String(body.buyerName).trim(),
+      buyerPhone: String(body.buyerPhone).trim(),
+      pickupAddress: String(body.pickupAddress).trim(),
+      pickupLatitude: plat,
+      pickupLongitude: plon,
+      deliveryAddress: String(body.deliveryAddress).trim(),
+      deliveryLatitude: dlat,
+      deliveryLongitude: dlon,
+      packageDescription: body.packageDescription ? String(body.packageDescription).trim() : '',
+      deliveryFee: fee,
+      distance: dist,
+      confirmationCodeHash: codeHash,
+      confirmationCodeEncrypted: encrypted,
+      confirmationCodeCreatedAt: now,
+      confirmationCodeExpiresAt: expiresAt,
+      confirmationCodeUsedAt: null,
+      confirmationAttempts: 0,
+      confirmationBlocked: false,
+      deliveredAt: null,
+      status: 'en_attente_livreur',
+      assignedLivreurId: null,
+      assignedAt: null,
+      orderId: body.orderId || null,
+      createdAt: now,
+      updatedAt: now,
+      history: [{ action: 'created', at: now, by: req.user.id }],
+    };
+    const assigned = await withAssignmentLock(() => attemptAssignLivreur(livraison));
+    if (assigned) {
+      livraison.status = 'attribuee';
+      livraison.assignedLivreurId = assigned.livreur.id;
+      livraison.assignedAt = now;
+      livraison.history.push({ action: 'assigned', at: now, by: 'system', livreurId: assigned.livreur.id });
+      // marquer livreur indisponible
+      const livreurs = readJSONFile(LIVREURS_FILE);
+      const li = livreurs.findIndex((l) => l.id === assigned.livreur.id);
+      if (li !== -1) { livreurs[li].isAvailable = false; writeJSONFile(LIVREURS_FILE, livreurs); }
+      try { createNotification(assigned.livreur.id, 'livraison_assigned', 'Nouvelle mission', 'Une nouvelle livraison vous a été attribuée.', { livraisonId: livraison.id }, `livraison_assign:${livraison.id}`); } catch (e) {}
+      try { createNotification(req.user.id, 'livraison_created', 'Livraison créée', 'Votre demande de livraison a été créée et attribuée.', { livraisonId: livraison.id }, `livraison_created:${livraison.id}`); } catch (e) {}
+    } else {
+      try { createNotification(req.user.id, 'livraison_created', 'Livraison créée', 'Votre demande de livraison est en attente d’un livreur.', { livraisonId: livraison.id }, `livraison_created:${livraison.id}`); } catch (e) {}
+    }
+    const all = readJSONFile(LIVRAISONS_FILE);
+    all.push(livraison);
+    const ok = writeJSONFile(LIVRAISONS_FILE, all);
+    if (!ok) return res.status(500).json({ error: 'Erreur enregistrement' });
+    res.status(201).json({ success: true, livraison });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Livreur: disponibilité
+app.put('/api/livreurs/availability', authenticateToken, requireLivreur, async (req, res) => {
+  try {
+    const available = req.body?.available === true;
+    const livreurs = readJSONFile(LIVREURS_FILE);
+    const idx = livreurs.findIndex((l) => l.userId === req.user.id);
+    if (idx === -1) return res.status(404).json({ error: 'Livreur introuvable' });
+    livreurs[idx].isAvailable = available;
+    livreurs[idx].updatedAt = new Date().toISOString();
+    writeJSONFile(LIVREURS_FILE, livreurs);
+    // tentative d'attribution des livraisons en attente
+    if (available) {
+      const livraisons = readJSONFile(LIVRAISONS_FILE);
+      for (const lv of livraisons) {
+        if (lv.status === 'en_attente_livreur') {
+          const assigned = await withAssignmentLock(() => attemptAssignLivreur(lv));
+          if (assigned && assigned.livreur.id === livreurs[idx].id) {
+            lv.status = 'attribuee';
+            lv.assignedLivreurId = assigned.livreur.id;
+            lv.assignedAt = new Date().toISOString();
+            lv.history = lv.history || [];
+            lv.history.push({ action: 'assigned', at: lv.assignedAt, by: 'system', livreurId: assigned.livreur.id });
+            livreurs[idx].isAvailable = false;
+            writeJSONFile(LIVREURS_FILE, livreurs);
+            writeJSONFile(LIVRAISONS_FILE, livraisons);
+            try { createNotification(assigned.livreur.id, 'livraison_assigned', 'Nouvelle mission', 'Une nouvelle livraison vous a été attribuée.', { livraisonId: lv.id }, `livraison_assign:${lv.id}`); } catch (e) {}
+            break;
+          }
+        }
+      }
+    }
+    res.json({ success: true, isAvailable: available });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Livreur: position GPS
+app.put('/api/livreurs/location', authenticateToken, requireLivreur, async (req, res) => {
+  try {
+    const lat = Number(req.body?.latitude);
+    const lon = Number(req.body?.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return res.status(400).json({ error: 'Coordonnées invalides' });
+    const livreurs = readJSONFile(LIVREURS_FILE);
+    const idx = livreurs.findIndex((l) => l.userId === req.user.id);
+    if (idx === -1) return res.status(404).json({ error: 'Livreur introuvable' });
+    livreurs[idx].latitude = lat;
+    livreurs[idx].longitude = lon;
+    livreurs[idx].updatedAt = new Date().toISOString();
+    writeJSONFile(LIVREURS_FILE, livreurs);
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Livreur: mes missions
+app.get('/api/livreurs/missions', authenticateToken, requireLivreur, (req, res) => {
+  try {
+    const livreurs = readJSONFile(LIVREURS_FILE);
+    const l = livreurs.find((x) => x.userId === req.user.id);
+    const livraisons = readJSONFile(LIVRAISONS_FILE).filter((lv) => lv.assignedLivreurId === l.id);
+    res.json({ missions: livraisons });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Vendeur: mes livraisons
+app.get('/api/livraisons/my', authenticateToken, (req, res) => {
+  try {
+    const list = readJSONFile(LIVRAISONS_FILE).filter((lv) => lv.sellerId === req.user.id);
+    res.json({ livraisons: list });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Détail livraison (vendeur/livreur/admin)
+app.get('/api/livraisons/:id', authenticateToken, (req, res) => {
+  try {
+    const lv = readJSONFile(LIVRAISONS_FILE).find((x) => x.id === req.params.id);
+    if (!lv) return res.status(404).json({ error: 'Livraison introuvable' });
+    const users = readJSONFile(USERS_FILE);
+    const u = users.find((x) => x.id === req.user.id);
+    const isAdmin = u && u.role === 'admin';
+    const isSeller = lv.sellerId === req.user.id;
+    const livreurs = readJSONFile(LIVREURS_FILE);
+    const l = livreurs.find((x) => x.userId === req.user.id);
+    const isLivreur = l && lv.assignedLivreurId === l.id;
+    if (!isAdmin && !isSeller && !isLivreur) return res.status(403).json({ error: 'Accès refusé' });
+    res.json({ livraison: lv });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Statut: récupéré
+app.put('/api/livraisons/:id/pickup', authenticateToken, requireLivreur, async (req, res) => {
+  try {
+    const all = readJSONFile(LIVRAISONS_FILE);
+    const idx = all.findIndex((x) => x.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Livraison introuvable' });
+    const livreurs = readJSONFile(LIVREURS_FILE);
+    const l = livreurs.find((x) => x.userId === req.user.id);
+    if (!l || all[idx].assignedLivreurId !== l.id) return res.status(403).json({ error: 'Accès refusé' });
+    if (all[idx].status !== 'attribuee') return res.status(400).json({ error: 'Statut invalide' });
+    const now = new Date().toISOString();
+    all[idx].status = 'recuperee';
+    all[idx].updatedAt = now;
+    all[idx].history = all[idx].history || [];
+    all[idx].history.push({ action: 'picked_up', at: now, by: req.user.id });
+    writeJSONFile(LIVRAISONS_FILE, all);
+    try { createNotification(all[idx].sellerId, 'livraison_picked_up', 'Colis récupéré', 'Le colis a été récupéré par le livreur.', { livraisonId: all[idx].id }, `livraison_pickup:${all[idx].id}`); } catch (e) {}
+    res.json({ success: true, status: 'recuperee' });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Statut: en cours
+app.put('/api/livraisons/:id/in-progress', authenticateToken, requireLivreur, async (req, res) => {
+  try {
+    const all = readJSONFile(LIVRAISONS_FILE);
+    const idx = all.findIndex((x) => x.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Livraison introuvable' });
+    const livreurs = readJSONFile(LIVREURS_FILE);
+    const l = livreurs.find((x) => x.userId === req.user.id);
+    if (!l || all[idx].assignedLivreurId !== l.id) return res.status(403).json({ error: 'Accès refusé' });
+    if (all[idx].status !== 'recuperee') return res.status(400).json({ error: 'Statut invalide' });
+    const now = new Date().toISOString();
+    all[idx].status = 'en_cours';
+    all[idx].updatedAt = now;
+    all[idx].history = all[idx].history || [];
+    all[idx].history.push({ action: 'in_progress', at: now, by: req.user.id });
+    writeJSONFile(LIVRAISONS_FILE, all);
+    try { createNotification(all[idx].sellerId, 'livraison_in_progress', 'Livraison en cours', 'La livraison est en cours.', { livraisonId: all[idx].id }, `livraison_progress:${all[idx].id}`); } catch (e) {}
+    res.json({ success: true, status: 'en_cours' });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Statut: livrée
+app.put('/api/livraisons/:id/deliver', authenticateToken, requireLivreur, async (req, res) => {
+  return res.status(400).json({ error: 'Utiliser /api/livraisons/:id/confirm-delivery avec le code' });
+});
+
+// Annulation
+app.put('/api/livraisons/:id/cancel', authenticateToken, async (req, res) => {
+  try {
+    const all = readJSONFile(LIVRAISONS_FILE);
+    const idx = all.findIndex((x) => x.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Livraison introuvable' });
+    const users = readJSONFile(USERS_FILE);
+    const u = users.find((x) => x.id === req.user.id);
+    const isAdmin = u && u.role === 'admin';
+    const isSeller = all[idx].sellerId === req.user.id;
+    const livreurs = readJSONFile(LIVREURS_FILE);
+    const l = livreurs.find((x) => x.userId === req.user.id);
+    const isLivreur = l && all[idx].assignedLivreurId === l.id;
+    if (!isAdmin && !isSeller && !isLivreur) return res.status(403).json({ error: 'Accès refusé' });
+    if (['livree','annulee'].includes(all[idx].status)) return res.status(400).json({ error: 'Statut non annulable' });
+    // Annulation d'attribution par livreur avant récupération
+    if (isLivreur && all[idx].status === 'attribuee') {
+      const now = new Date().toISOString();
+      all[idx].status = 'en_attente_livreur';
+      all[idx].assignedLivreurId = null;
+      all[idx].assignedAt = null;
+      all[idx].updatedAt = now;
+      all[idx].history = all[idx].history || [];
+      all[idx].history.push({ action: 'unassigned_by_livreur', at: now, by: req.user.id, reason: req.body?.reason || '' });
+      const li = livreurs.findIndex((x) => x.id === l.id);
+      if (li !== -1) { livreurs[li].isAvailable = true; }
+      writeJSONFile(LIVREURS_FILE, livreurs);
+      writeJSONFile(LIVRAISONS_FILE, all);
+      // relancer attribution
+      (async () => {
+        await withAssignmentLock(async () => {
+          const assigned = attemptAssignLivreur(all[idx]);
+          if (assigned) {
+            all[idx].status = 'attribuee';
+            all[idx].assignedLivreurId = assigned.livreur.id;
+            all[idx].assignedAt = new Date().toISOString();
+            all[idx].history.push({ action: 'assigned', at: all[idx].assignedAt, by: 'system', livreurId: assigned.livreur.id });
+            const livreurs2 = readJSONFile(LIVREURS_FILE);
+            const li2 = livreurs2.findIndex((x) => x.id === assigned.livreur.id);
+            if (li2 !== -1) { livreurs2[li2].isAvailable = false; writeJSONFile(LIVREURS_FILE, livreurs2); }
+            writeJSONFile(LIVRAISONS_FILE, all);
+            try { createNotification(assigned.livreur.id, 'livraison_assigned', 'Nouvelle mission', 'Une nouvelle livraison vous a été attribuée.', { livraisonId: all[idx].id }, `livraison_assign:${all[idx].id}`); } catch (e) {}
+          }
+        });
+      })();
+      try { createNotification(all[idx].sellerId, 'livraison_unassigned', 'Livreur indisponible', 'La mission a été remise en attente d’un livreur.', { livraisonId: all[idx].id }, `livraison_unassign:${all[idx].id}`); } catch (e) {}
+      return res.json({ success: true, status: 'en_attente_livreur' });
+    }
+    if (isLivreur && ['recuperee','en_cours'].includes(all[idx].status)) {
+      return res.status(400).json({ error: 'Annulation non autorisée après récupération' });
+    }
+    // Annulation définitive (vendeur/admin)
+    const now = new Date().toISOString();
+    all[idx].status = 'annulee';
+    all[idx].updatedAt = now;
+    all[idx].history = all[idx].history || [];
+    all[idx].history.push({ action: 'cancelled', at: now, by: req.user.id });
+    writeJSONFile(LIVRAISONS_FILE, all);
+    if (all[idx].assignedLivreurId) {
+      const li = livreurs.findIndex((x) => x.id === all[idx].assignedLivreurId);
+      if (li !== -1) { livreurs[li].isAvailable = true; writeJSONFile(LIVREURS_FILE, livreurs); }
+    }
+    try { createNotification(all[idx].sellerId, 'livraison_cancelled', 'Livraison annulée', 'La livraison a été annulée.', { livraisonId: all[idx].id }, `livraison_cancel:${all[idx].id}`); } catch (e) {}
+    res.json({ success: true, status: 'annulee' });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Admin: toutes les livraisons
+app.get('/api/admin/livraisons', authenticateToken, requireAdmin, (req, res) => {
+  try {
+    res.json({ livraisons: readJSONFile(LIVRAISONS_FILE) });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Confirmer la remise par code
+app.post('/api/livraisons/:id/confirm-delivery', authenticateToken, requireLivreur, async (req, res) => {
+  try {
+    const code = String(req.body?.code || '').trim();
+    if (!/^\d{6}$/.test(code)) return res.status(400).json({ error: 'Code invalide' });
+    const all = readJSONFile(LIVRAISONS_FILE);
+    const idx = all.findIndex((x) => x.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Livraison introuvable' });
+    const livreurs = readJSONFile(LIVREURS_FILE);
+    const l = livreurs.find((x) => x.userId === req.user.id);
+    if (!l || all[idx].assignedLivreurId !== l.id) return res.status(403).json({ error: 'Accès refusé' });
+    if (!['recuperee','en_cours'].includes(all[idx].status)) return res.status(400).json({ error: 'Statut invalide' });
+    if (all[idx].confirmationBlocked === true) return res.status(429).json({ error: 'Trop de tentatives' });
+    if (all[idx].confirmationCodeUsedAt) return res.status(400).json({ error: 'Code déjà utilisé' });
+    const now = Date.now();
+    if (new Date(all[idx].confirmationCodeExpiresAt).getTime() < now) return res.status(400).json({ error: 'Code expiré' });
+    const hash = crypto.createHash('sha256').update(code + (process.env.DELIVERY_CODE_SECRET || 'djassa')).digest('hex');
+    const stored = Buffer.from(all[idx].confirmationCodeHash || '', 'hex');
+    const provided = Buffer.from(hash, 'hex');
+    let ok = false;
+    if (stored.length === provided.length) {
+      try { ok = crypto.timingSafeEqual(stored, provided); } catch (e) { ok = false; }
+    }
+    if (!ok) {
+      all[idx].confirmationAttempts = (all[idx].confirmationAttempts || 0) + 1;
+      if (all[idx].confirmationAttempts >= 5) all[idx].confirmationBlocked = true;
+      writeJSONFile(LIVRAISONS_FILE, all);
+      return res.status(400).json({ error: 'Code incorrect' });
+    }
+    const nowIso = new Date().toISOString();
+    all[idx].status = 'livree';
+    all[idx].updatedAt = nowIso;
+    all[idx].deliveredAt = nowIso;
+    all[idx].confirmationCodeUsedAt = nowIso;
+    all[idx].history = all[idx].history || [];
+    all[idx].history.push({ action: 'delivered', at: nowIso, by: req.user.id });
+    writeJSONFile(LIVRAISONS_FILE, all);
+    const li = livreurs.findIndex((x) => x.id === l.id);
+    if (li !== -1) { livreurs[li].isAvailable = true; writeJSONFile(LIVREURS_FILE, livreurs); }
+    try { createNotification(all[idx].sellerId, 'livraison_delivered', 'Livraison terminée', 'La livraison a été effectuée.', { livraisonId: all[idx].id }, `livraison_delivered:${all[idx].id}`); } catch (e) {}
+    res.json({ success: true, status: 'livree' });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Récupérer le code de confirmation (vendeur propriétaire)
+app.get('/api/livraisons/:id/confirmation-code', authenticateToken, (req, res) => {
+  try {
+    const all = readJSONFile(LIVRAISONS_FILE);
+    const idx = all.findIndex((x) => x.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ error: 'Livraison introuvable' });
+    if (all[idx].sellerId !== req.user.id) return res.status(403).json({ error: 'Accès refusé' });
+    if (['annulee','livree'].includes(all[idx].status)) return res.status(400).json({ error: 'Livraison non éligible' });
+    if (all[idx].confirmationCodeUsedAt) return res.status(400).json({ error: 'Code déjà utilisé' });
+    if (new Date(all[idx].confirmationCodeExpiresAt).getTime() < Date.now()) return res.status(400).json({ error: 'Code expiré' });
+    const code = decryptCode(all[idx].confirmationCodeEncrypted);
+    if (!code) return res.status(500).json({ error: 'Erreur déchiffrement' });
+    res.json({ code, expiresAt: all[idx].confirmationCodeExpiresAt });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
   }
 });
 
