@@ -6037,8 +6037,44 @@ app.post('/api/admin/livreurs/applications/:id/approve', authenticateToken, requ
     apps[idx].history.push({ action: 'approved', at: now, by: req.user.id });
     const ok = saveLivreurApplications(apps);
     if (!ok) return res.status(500).json({ error: 'Erreur enregistrement' });
-    try { createNotification(apps[idx].userId, 'livreur_application_approved', 'Candidature acceptée', 'Félicitations ! Votre candidature a été acceptée.', { applicationId: apps[idx].id }, `livreur_approve:${apps[idx].id}`); } catch (e) {}
-    res.json({ success: true, status: 'acceptee' });
+
+    // Activation automatique du compte livreur
+    apps[idx].isActive = true;
+    apps[idx].isAvailable = false;
+    apps[idx].activatedAt = now;
+    apps[idx].activatedBy = req.user.id;
+    apps[idx].updatedAt = now;
+    apps[idx].history.push({ action: 'activated', at: now, by: req.user.id });
+
+    const okApps2 = saveLivreurApplications(apps);
+    if (!okApps2) return res.status(500).json({ error: 'Erreur enregistrement candidature' });
+
+    const userId = apps[idx].userId;
+    const users = readJSONFile(USERS_FILE);
+    const uIdx = users.findIndex((u) => u.id === userId);
+    if (uIdx === -1) {
+      apps[idx].isActive = false;
+      apps[idx].isAvailable = undefined;
+      apps[idx].activatedAt = undefined;
+      apps[idx].activatedBy = undefined;
+      saveLivreurApplications(apps);
+      return res.status(404).json({ error: 'Utilisateur introuvable' });
+    }
+    users[uIdx] = { ...users[uIdx], isLivreur: true, livreurApplicationId: apps[idx].id };
+    const okUsers = writeJSONFile(USERS_FILE, users);
+    if (!okUsers) {
+      apps[idx].isActive = false;
+      apps[idx].isAvailable = undefined;
+      apps[idx].activatedAt = undefined;
+      apps[idx].activatedBy = undefined;
+      saveLivreurApplications(apps);
+      return res.status(500).json({ error: 'Erreur enregistrement utilisateur' });
+    }
+
+    try { createNotification(userId, 'livreur_application_approved', 'Candidature acceptée', 'Félicitations ! Votre candidature a été acceptée et votre compte livreur est activé.', { applicationId: apps[idx].id }, `livreur_approve:${apps[idx].id}`); } catch (e) {}
+    try { createNotification(userId, 'livreur_activated', 'Compte livreur activé', 'Votre compte livreur DJASSACI est maintenant activé.', { applicationId: apps[idx].id }, `livreur_activate:${apps[idx].id}`); } catch (e) {}
+    res.json({ success: true, status: 'acceptee', isActive: true });
+    return;
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
   }
