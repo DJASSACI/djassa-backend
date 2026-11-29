@@ -5905,6 +5905,8 @@ app.get('/api/livreurs/my-application', authenticateToken, (req, res) => {
       const uIdx = users.findIndex((u) => u.id === app.userId);
       if (uIdx !== -1 && users[uIdx].suspended !== true) {
         if (app.isActive !== true) {
+          const now = new Date().toISOString();
+          app.isActive = true;
           app.isAvailable = false;
           app.activatedAt = app.activatedAt || now;
           app.updatedAt = now;
