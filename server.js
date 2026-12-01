@@ -6621,7 +6621,15 @@ app.get('/api/livreurs/missions', authenticateToken, requireLivreur, (req, res) 
     const available = canSeeAvailable
       ? all.filter((lv) => lv.status === 'en_attente_livreur' && !lv.assignedLivreurId).map(sanitize)
       : [];
-    const assigned = all.filter((lv) => l && (String(lv.assignedLivreurId) === String(l.id) || String(lv.assignedLivreurId) === String(l.userId)));
+    const assigned = all
+      .filter((lv) => l && (String(lv.assignedLivreurId) === String(l.id) || String(lv.assignedLivreurId) === String(l.userId)))
+      .map((lv) => {
+        // Coordonnees utiles au livreur ayant accepte, sans exposer le code chiffre/hash.
+        const o = { ...lv };
+        delete o.confirmationCodeEncrypted;
+        delete o.confirmationCodeHash;
+        return o;
+      });
     res.json({ missions: [...available, ...assigned] });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
@@ -6642,7 +6650,7 @@ function buildLivraisonForSeller(lv) {
     let phone = null;
     try {
       const livreurs = readJSONFile(LIVREURS_FILE);
-      const lvr = livreurs.find((x) => String(x.id) === String(out.assignedLivreurId));
+      const lvr = livreurs.find((x) => String(x.id) === String(out.assignedLivreurId) || String(x.userId) === String(out.assignedLivreurId));
       if (lvr) {
         const p = lvr.personal || {};
         const full = [p.prenom, p.nom]
