@@ -6610,6 +6610,7 @@ app.get('/api/livreurs/missions', authenticateToken, requireLivreur, (req, res) 
       deliveryLatitude: lv.deliveryLatitude,
       deliveryLongitude: lv.deliveryLongitude,
       packageDescription: lv.packageDescription,
+      vehicleType: lv.vehicleType,
       deliveryFee: lv.deliveryFee,
       distance: lv.distance,
       orderId: lv.orderId,
@@ -6714,6 +6715,51 @@ app.get('/api/livraisons/by-order/:orderId', authenticateToken, (req, res) => {
         updatedAt: full.updatedAt || null,
       },
     });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Acheteur: code de confirmation automatique (uniquement commande Promotion)
+app.get('/api/livraisons/:id/buyer-confirmation-code', authenticateToken, (req, res) => {
+  try {
+    const all = readJSONFile(LIVRAISONS_FILE);
+    const lv = all.find((x) => String(x.id) === String(req.params.id));
+    if (!lv) return res.status(404).json({ error: 'Livraison introuvable' });
+    // 2. La livraison doit être liée à une commande.
+    if (!lv.orderId) return res.status(404).json({ error: 'Aucune commande associée' });
+    // 3. Retrouver la commande côté serveur (jamais l'ordre du frontend).
+    const orders = readJSONFile(ORDERS_FILE);
+    const order = orders.find((o) => String(o.id) === String(lv.orderId));
+    if (!order) return res.status(404).json({ error: 'Commande introuvable' });
+    // 4. Propriété stricte de la commande.
+    if (String(order.utilisateurId) !== String(req.user.id)) return res.status(403).json({ error: 'Accès refusé' });
+    // 5. Commande réellement Promotion: article présent dans promotions et absent de products.
+    const products = readJSONFile(PRODUCTS_FILE);
+    const promotions = readJSONFile(PROMOTIONS_FILE);
+    const isPromotionOrder = Array.isArray(order.articles) && order.articles.some((a) => {
+      const rawId = a && a.id !== undefined ? a.id : (a && a.product ? a.product.id : undefined);
+      if (rawId === undefined || rawId === null) return false;
+      const idStr = String(rawId);
+      const inPromos = promotions.some((p) => String(p.id) === idStr);
+      const inProducts = products.some((p) => String(p.id) === idStr);
+      return inPromos && !inProducts;
+    });
+    if (!isPromotionOrder) return res.status(404).json({ error: 'Commande non promotionnelle' });
+    // 6. Statut non terminal.
+    if (['livree', 'annulee'].includes(lv.status)) return res.status(400).json({ error: 'Livraison non éligible' });
+    // 7. Code non déjà utilisé.
+    if (lv.confirmationCodeUsedAt) return res.status(400).json({ error: 'Code déjà utilisé' });
+    // 8. Code non expiré.
+    if (new Date(lv.confirmationCodeExpiresAt).getTime() < Date.now()) return res.status(400).json({ error: 'Code expiré' });
+    // 9. Non bloqué.
+    if (lv.confirmationBlocked === true) return res.status(400).json({ error: 'Trop de tentatives' });
+    // 10. Tentatives sous la limite.
+    if ((lv.confirmationAttempts || 0) >= 5) return res.status(400).json({ error: 'Trop de tentatives' });
+    // 11. Déchiffrer uniquement après toutes les vérifications.
+    const code = decryptCode(lv.confirmationCodeEncrypted);
+    if (!code) return res.status(500).json({ error: 'Erreur déchiffrement' });
+    res.json({ code, expiresAt: lv.confirmationCodeExpiresAt });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
   }
