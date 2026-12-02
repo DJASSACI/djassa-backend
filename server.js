@@ -6256,16 +6256,18 @@ function haversineKm(lat1, lon1, lat2, lon2) {
 }
 
 // Bareme centralise par moyen de transport (ne pas modifier sans autorisation).
+// base = prix de base pour includedKm kilometres inclus, puis perKm par km supplementaire.
 const DELIVERY_VEHICLE_RATES = {
-  moto: { min: 500, perKm: 500 },
-  voiture: { min: 1000, perKm: 1000 },
-  velo: { min: 300, perKm: 300 },
+  velo: { base: 500, includedKm: 2, perKm: 100 },
+  moto: { base: 1000, includedKm: 3, perKm: 200 },
+  voiture: { base: 3500, includedKm: 3, perKm: 300 },
 };
 
 function computeDeliveryFee(vehicleType, distKm) {
   const rate = DELIVERY_VEHICLE_RATES[vehicleType];
   if (!rate) return null;
-  return Math.max(rate.min, Math.round(distKm * rate.perKm));
+  if (distKm <= rate.includedKm) return rate.base;
+  return Math.round(rate.base + (distKm - rate.includedKm) * rate.perKm);
 }
 
 function getEncryptionKey() {
@@ -6383,7 +6385,7 @@ app.post('/api/livraisons', authenticateToken, async (req, res) => {
     let dist = null;
     let fee = null;
     const rate = DELIVERY_VEHICLE_RATES[vehicleType];
-    const appliedRate = { vehicleType, min: rate.min, perKm: rate.perKm };
+    const appliedRate = { vehicleType, base: rate.base, includedKm: rate.includedKm, perKm: rate.perKm };
     if (hasDeliveryCoords) {
       dist = haversineKm(plat, plon, dlat, dlon);
       if (!Number.isFinite(dist) || dist < 0) return res.status(400).json({ error: 'Distance invalide' });
@@ -6432,7 +6434,7 @@ app.post('/api/livraisons', authenticateToken, async (req, res) => {
       orderId: orderIdForDelivery,
       createdAt: now,
       updatedAt: now,
-      history: [{ action: 'created', at: now, by: req.user.id }],
+      history: [{ action: 'created', at: now, by: req.user.id, role: req.user.role || null }],
     };
     const all = readJSONFile(LIVRAISONS_FILE);
     all.push(livraison);
@@ -6497,6 +6499,25 @@ app.post('/api/livreurs/missions/:id/accept', authenticateToken, requireLivreur,
       all[idx].assignedAt = now;
       all[idx].updatedAt = now;
       all[idx].history = all[idx].history || [];
+      if (all[idx].lastUnassignedLivreurId) {
+        let newNom = null;
+        try {
+          const np = (livreurs[li] && livreurs[li].personal) || {};
+          newNom = [np.prenom, np.nom].filter((v) => v != null && String(v).trim() !== '').join(' ').trim() || null;
+        } catch (_) { newNom = null; }
+        all[idx].history.push({
+          action: 'reassigned', at: now, by: req.user.id,
+          previousLivreurId: all[idx].lastUnassignedLivreurId,
+          previousLivreurNom: all[idx].lastUnassignedLivreurNom || null,
+          newLivreurId: req.user.id,
+          newLivreurNom: newNom,
+          reason: all[idx].lastUnassignedReason || '',
+        });
+        delete all[idx].lastUnassignedLivreurId;
+        delete all[idx].lastUnassignedLivreurNom;
+        delete all[idx].lastUnassignedReason;
+        delete all[idx].lastUnassignedAt;
+      }
       all[idx].history.push({ action: 'accepted', at: now, by: req.user.id });
       const ok = writeJSONFile(LIVRAISONS_FILE, all);
       if (!ok) { res.status(500).json({ error: 'Erreur enregistrement' }); return; }
@@ -7076,12 +7097,31 @@ app.put('/api/livraisons/:id/cancel', authenticateToken, async (req, res) => {
     // Annulation d'attribution par livreur avant récupération
     if (isLivreur && all[idx].status === 'attribuee') {
       const now = new Date().toISOString();
+      // Memoire de l'ancien livreur pour tracer une eventuelle reattribution.
+      const prevId = all[idx].assignedLivreurId;
+      let prevNom = null;
+      try {
+        const lvrPrev = livreurs.find((x) => String(x.id) === String(prevId) || String(x.userId) === String(prevId));
+        if (lvrPrev) {
+          const pp = lvrPrev.personal || {};
+          prevNom = [pp.prenom, pp.nom].filter((v) => v != null && String(v).trim() !== '').join(' ').trim() || null;
+          if (!prevNom && lvrPrev.userId != null) {
+            const pu = users.find((x) => String(x.id) === String(lvrPrev.userId));
+            if (pu) prevNom = [pu.prenom, pu.nom].filter((v) => v != null && String(v).trim() !== '').join(' ').trim() || null;
+          }
+        }
+      } catch (_) { prevNom = null; }
+      const reason = req.body?.reason || '';
       all[idx].status = 'en_attente_livreur';
       all[idx].assignedLivreurId = null;
       all[idx].assignedAt = null;
       all[idx].updatedAt = now;
+      all[idx].lastUnassignedLivreurId = prevId;
+      all[idx].lastUnassignedLivreurNom = prevNom;
+      all[idx].lastUnassignedReason = reason;
+      all[idx].lastUnassignedAt = now;
       all[idx].history = all[idx].history || [];
-      all[idx].history.push({ action: 'unassigned_by_livreur', at: now, by: req.user.id, reason: req.body?.reason || '' });
+      all[idx].history.push({ action: 'unassigned_by_livreur', at: now, by: req.user.id, reason });
       const li = livreurs.findIndex((x) => x.id === l.id);
       if (li !== -1) { livreurs[li].isAvailable = true; }
       writeJSONFile(LIVREURS_FILE, livreurs);
