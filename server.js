@@ -2214,6 +2214,12 @@ app.put('/api/admin/users/:id/verify-seller', authenticateToken, requireAdmin, a
       return res.status(404).json({ error: 'User not found' });
     }
 
+    // Capture AVANT modification pour ne notifier qu'a une nouvelle certification effective.
+    const _wasAlreadyCertifiedAdmin =
+      users[userIndex].sellerVerified === true &&
+      !!users[userIndex].sellerVerifiedUntil &&
+      new Date(users[userIndex].sellerVerifiedUntil).getTime() > Date.now();
+
     const now = new Date();
 
     const currentUntil = users[userIndex]?.sellerVerifiedUntil;
@@ -2246,13 +2252,7 @@ app.put('/api/admin/users/:id/verify-seller', authenticateToken, requireAdmin, a
     writeJSONFile(USERS_FILE, users);
 
     // Notification de certification au vendeur (pas à l'admin), anti-doublon si déjà certifié.
-    const nowForNotifAdmin = new Date();
-    const wasAlreadyCertifiedAdmin =
-      users[userIndex].sellerVerified === true &&
-      users[userIndex].sellerVerifiedUntil &&
-      new Date(users[userIndex].sellerVerifiedUntil).getTime() > nowForNotifAdmin.getTime();
-
-    if (!wasAlreadyCertifiedAdmin) {
+    if (!_wasAlreadyCertifiedAdmin) {
       const sellerAdmin = users[userIndex];
       if (sellerAdmin && sellerAdmin.fcmToken) {
         sendFcmToToken(sellerAdmin.fcmToken, {
@@ -2346,6 +2346,12 @@ app.put('/api/users/verify-seller', authenticateToken, async (req, res) => {
       return res.status(404).json({ error: 'User not found' });
     }
 
+    // Capture AVANT modification pour ne notifier qu'a une nouvelle certification effective.
+    const _wasAlreadyCertifiedUser =
+      users[userIndex].sellerVerified === true &&
+      !!users[userIndex].sellerVerifiedUntil &&
+      new Date(users[userIndex].sellerVerifiedUntil).getTime() > Date.now();
+
     const now = new Date();
 
     // Renouvellement 30 jours (recharge à chaque certification)
@@ -2384,13 +2390,7 @@ app.put('/api/users/verify-seller', authenticateToken, async (req, res) => {
     writeJSONFile(USERS_FILE, users);
 
     // Notification de certification au vendeur (lui-même), anti-doublon si déjà certifié.
-    const nowForNotifUser = new Date();
-    const wasAlreadyCertifiedUser =
-      users[userIndex].sellerVerified === true &&
-      users[userIndex].sellerVerifiedUntil &&
-      new Date(users[userIndex].sellerVerifiedUntil).getTime() > nowForNotifUser.getTime();
-
-    if (!wasAlreadyCertifiedUser) {
+    if (!_wasAlreadyCertifiedUser) {
       const sellerUser = users[userIndex];
       if (sellerUser && sellerUser.fcmToken) {
         sendFcmToToken(sellerUser.fcmToken, {
@@ -2476,7 +2476,7 @@ app.get('/api/users/:userId/follow', authenticateToken, (req, res) => {
   }
 });
 
-app.post('/api/users/:userId/follow', authenticateToken, (req, res) => {
+app.post('/api/users/:userId/follow', authenticateToken, async (req, res) => {
   try {
     const users = readJSONFile(USERS_FILE);
     const targetId = String(req.params.userId);
@@ -2504,6 +2504,28 @@ app.post('/api/users/:userId/follow', authenticateToken, (req, res) => {
         createdAt: new Date().toISOString(),
       });
       writeJSONFile(SUBSCRIPTIONS_FILE, subscriptions);
+
+      // Notification au propriétaire du compte suivi (nouvel abonné), anti-doublon.
+      try {
+        if (targetUser.fcmToken) {
+          sendFcmToToken(targetUser.fcmToken, {
+            title: '🎉 Nouvel abonné !',
+            body: 'Bonne nouvelle ! Un nouvel utilisateur vient de s\'abonner à votre compte DJASSACI. Continuez à partager vos produits !',
+            type: 'new_follower',
+            data: { followerId: String(followerId), followingId: String(targetId) },
+          }).catch(() => {});
+        }
+        await createNotification(
+          targetUser.id,
+          'new_follower',
+          '🎉 Nouvel abonné !',
+          'Bonne nouvelle ! Un nouvel utilisateur vient de s\'abonner à votre compte DJASSACI. Continuez à partager vos produits !',
+          { followerId: String(followerId), followingId: String(targetId) },
+          `new_follower:${followerId}:${targetId}`
+        );
+      } catch (notifError) {
+        console.error('Persistent notification error (new_follower):', notifError && notifError.message ? notifError.message : 'error');
+      }
     }
 
     const followersCount = subscriptions.filter(
