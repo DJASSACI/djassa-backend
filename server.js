@@ -4409,11 +4409,22 @@ app.post('/api/teams', authenticateToken, async (req, res) => {
       return res.status(500).json({ error: 'Impossible de générer un identifiant d\'équipe unique' });
     }
 
+    const teamNameRaw = (req.body && req.body.teamName != null) ? String(req.body.teamName) : '';
+    const teamNameTrimmed = teamNameRaw.trim();
+    let teamName = null;
+    if (teamNameTrimmed !== '') {
+      if (teamNameTrimmed.length < 3 || teamNameTrimmed.length > 40) {
+        return res.status(400).json({ error: 'Nom d\'�quipe invalide (3 � 40 caract�res)' });
+      }
+      teamName = teamNameTrimmed;
+    }
+
     const team = {
       teamId,
       promotionId,
       creatorId,
       beneficiaryId: creatorId,
+      teamName,
       targetAmount,
       collectedAmount: 0,
       participants: [{ userId: creatorId, joinedAt: now.toISOString() }],
@@ -4489,15 +4500,132 @@ app.get('/api/teams/:id', authenticateToken, async (req, res) => {
   }
 });
 
-// POST /api/teams/:id/join → rejoindre une équipe ouverte (PHASE C)
-app.post('/api/teams/:id/join', authenticateToken, async (req, res) => {
+// POST /api/teams/:id/extend → prolonger une équipe expirée (créateur uniquement)
+// POST /api/teams/:id/rename
+app.post('/api/teams/:id/rename', authenticateToken, async (req, res) => {
+  try {
+    const teamId = parseInt(req.params.id, 10);
+    if (!teamId || Number.isNaN(teamId)) return res.status(400).json({ error: 'Identifiant �quipe invalide' });
+    const userId = parseInt(req.user.id, 10);
+    const teams = readJSONFile(TEAM_PURCHASES_FILE);
+    const idx = teams.findIndex((t) => parseInt(t.teamId, 10) === teamId);
+    if (idx === -1) return res.status(404).json({ error: '�quipe introuvable' });
+    if (parseInt(teams[idx].creatorId, 10) !== userId) return res.status(403).json({ error: 'Seul le cr�ateur peut renommer' });
+    const raw = (req.body && req.body.teamName != null) ? String(req.body.teamName) : '';
+    const name = raw.trim();
+    if (name.length < 3 || name.length > 40) return res.status(400).json({ error: 'Nom invalide (3 � 40 caract�res)' });
+    teams[idx].teamName = name;
+    teams[idx].updatedAt = new Date().toISOString();
+    writeJSONFile(TEAM_PURCHASES_FILE, teams);
+    return res.json({ success: true, team: teams[idx] });
+  } catch (e) {
+    return res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// DELETE /api/teams/:id/members/:userId
+app.delete('/api/teams/:id/members/:userId', authenticateToken, async (req, res) => {
+  try {
+    const teamId = parseInt(req.params.id, 10);
+    const memberUserId = parseInt(req.params.userId, 10);
+    if (!teamId || Number.isNaN(teamId) || !memberUserId || Number.isNaN(memberUserId)) {
+      return res.status(400).json({ error: 'Param�tres invalides' });
+    }
+    const userId = parseInt(req.user.id, 10);
+    const teams = readJSONFile(TEAM_PURCHASES_FILE);
+    const idx = teams.findIndex((t) => parseInt(t.teamId, 10) === teamId);
+    if (idx === -1) return res.status(404).json({ error: '�quipe introuvable' });
+    if (parseInt(teams[idx].creatorId, 10) !== userId) return res.status(403).json({ error: 'Seul le cr�ateur peut retirer un membre' });
+    if (memberUserId === userId) return res.status(400).json({ error: 'Le cr�ateur ne peut pas se retirer' });
+    if (teams[idx].finalOrderId) return res.status(400).json({ error: '�quipe non modifiable' });
+    const participants = Array.isArray(teams[idx].participants) ? teams[idx].participants : [];
+    const memberIdx = participants.findIndex((p) => parseInt(p.userId, 10) === memberUserId);
+    if (memberIdx === -1) return res.status(404).json({ error: 'Membre introuvable' });
+    const payments = readJSONFile(TEAM_PAYMENTS_FILE);
+    const hasPaid = payments.some((p) => parseInt(p.teamId, 10) === teamId && parseInt(p.userId, 10) === memberUserId && (p.status === 'confirmed' || p.status === 'partial' || Number(p.amount) > 0));
+    if (hasPaid || Number(participants[memberIdx].paidAmount || 0) > 0) {
+      return res.status(400).json({ error: 'Ce membre a d�j� contribu�, retrait impossible' });
+    }
+    payments.forEach((p) => {
+      if (parseInt(p.teamId, 10) === teamId && parseInt(p.userId, 10) === memberUserId && p.status !== 'confirmed') {
+        p.status = 'cancelled';
+        p.invalidatedAt = new Date().toISOString();
+        p.invalidatedReason = 'member_removed';
+      }
+    });
+    writeJSONFile(TEAM_PAYMENTS_FILE, payments);
+    participants.splice(memberIdx, 1);
+    teams[idx].participants = participants;
+    teams[idx].updatedAt = new Date().toISOString();
+    writeJSONFile(TEAM_PURCHASES_FILE, teams);
+    return res.json({ success: true, team: teams[idx] });
+  } catch (e) {
+    return res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+app.post('/api/teams/:id/extend', authenticateToken, async (req, res) => {
   try {
     const teamId = parseInt(req.params.id, 10);
     if (!teamId || Number.isNaN(teamId)) {
       return res.status(400).json({ error: 'Identifiant équipe invalide' });
     }
-
     const userId = parseInt(req.user.id, 10);
+    if (!userId || Number.isNaN(userId)) {
+      return res.status(401).json({ error: 'Utilisateur non authentifié' });
+    }
+    const additionalDays = Number(req.body && req.body.additionalDays);
+    if (!Number.isInteger(additionalDays) || additionalDays <= 0 || !Number.isSafeInteger(additionalDays)) {
+      return res.status(400).json({ error: 'Durée invalide' });
+    }
+    const teams = readJSONFile(TEAM_PURCHASES_FILE);
+    const idx = teams.findIndex((t) => parseInt(t.teamId, 10) === teamId);
+    if (idx === -1) return res.status(404).json({ error: 'Équipe introuvable' });
+    const team = teams[idx];
+    if (parseInt(team.creatorId, 10) !== userId) {
+      return res.status(403).json({ error: 'Seul le créateur peut prolonger' });
+    }
+    if (team.finalOrderId) {
+      return res.status(400).json({ error: 'Équipe déjà finalisée' });
+    }
+    const status = effectiveTeamStatus(team);
+    if (status === 'completed' || status === 'cancelled' || team.status === 'completed' || team.status === 'cancelled') {
+      return res.status(400).json({ error: 'Équipe non prolongeable' });
+    }
+    if (!(status === 'expired' || isTeamExpired(team))) {
+      return res.status(400).json({ error: 'Équipe non expirée' });
+    }
+    const previousExpiresAt = team.expiresAt ? new Date(team.expiresAt).toISOString() : new Date().toISOString();
+    const base = Math.max(Date.now(), new Date(team.expiresAt).getTime() || Date.now());
+    const candidateMs = base + additionalDays * 24 * 60 * 60 * 1000;
+    if (!Number.isFinite(candidateMs)) {
+      return res.status(400).json({ error: 'Durée invalide' });
+    }
+    const newExpiresAt = new Date(candidateMs).toISOString();
+    const extensions = Array.isArray(team.extensions) ? team.extensions.slice() : [];
+    extensions.push({
+      extendedAt: new Date().toISOString(),
+      additionalDays,
+      previousExpiresAt,
+      newExpiresAt,
+      extendedBy: userId,
+    });
+    const updatedTeam = { ...team, expiresAt: newExpiresAt, status: 'open', extensions };
+    teams[idx] = updatedTeam;
+    writeJSONFile(TEAM_PURCHASES_FILE, teams);
+    const view = buildTeamView(updatedTeam);
+    return res.json({ message: 'Équipe prolongée', team: view });
+  } catch (error) {
+    console.error('Extend team error:', error);
+    return res.status(500).json({ error: 'Server error' });
+  }
+});
+
+
+// POST /api/teams/:id/join ? rejoindre une �quipe ouverte (PHASE C)
+app.post('/api/teams/:id/join', authenticateToken, async (req, res) => {
+  try {
+    const teamId = parseInt(req.params.id, 10);
     if (!userId || Number.isNaN(userId)) {
       return res.status(401).json({ error: 'Utilisateur non authentifié' });
     }
@@ -4585,7 +4713,7 @@ app.post('/api/teams/:id/join', authenticateToken, async (req, res) => {
       const member = usersForNotif.find((u) => parseInt(u && u.id, 10) === memberId);
       if (member) {
         try {
-          await createNotification(member.id, 'team_participant_joined', 'Nouvel équipier !', `Un nouveau membre a rejoint votre équipe d'achat #${teamId}.`, { teamId }, `team_participant_joined:${teamId}:${memberId}`);
+          await createNotification(member.id, 'team_participant_joined', 'Nouvel �quipier !', 'Un nouveau membre a rejoint votre �quipe d\'achat #' + teamId + '.', { teamId }, 'team_participant_joined:' + teamId + ':' + memberId);
         } catch (notifError) {
           console.error('Persistent notification error (team_participant_joined):', notifError && notifError.message ? notifError.message : 'error');
         }
@@ -4681,7 +4809,7 @@ app.post('/api/teams/join-by-code', authenticateToken, async (req, res) => {
       const member = usersForNotif.find((u) => parseInt(u && u.id, 10) === memberId);
       if (member) {
         try {
-          await createNotification(member.id, 'team_participant_joined', 'Nouvel équipier !', `Un nouveau membre a rejoint votre équipe d'achat #${teamId}.`, { teamId }, `team_participant_joined:${teamId}:${memberId}`);
+          await createNotification(member.id, 'team_participant_joined', 'Nouvel �quipier !', 'Un nouveau membre a rejoint votre �quipe d\'achat #' + teamId + '.', { teamId }, 'team_participant_joined:' + teamId + ':' + memberId);
         } catch (notifError) {
           console.error('Persistent notification error (team_participant_joined):', notifError && notifError.message ? notifError.message : 'error');
         }
@@ -4770,7 +4898,8 @@ app.get('/api/teams/:id/messages', authenticateToken, (req, res) => {
 
     const messages = readTeamMessagesFile()
       .filter((m) => m && parseInt(m.teamId, 10) === teamId)
-      .sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0));
+      .sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0))
+      .map((m) => enrichTeamMessageWithSender(m));
 
     return res.json({ messages });
   } catch (error) {
@@ -4802,19 +4931,34 @@ app.post('/api/teams/:id/messages', authenticateToken, async (req, res) => {
     }
 
     const text = sanitizeTeamMessageText(req.body && req.body.message);
-    if (!text) {
-      return res.status(400).json({ error: 'Message requis (1 à 1000 caractères)' });
+    const imageUrl = (req.body && req.body.imageUrl != null) ? String(req.body.imageUrl).trim() : '';
+    const imagePublicId = (req.body && req.body.imagePublicId != null) ? String(req.body.imagePublicId).trim() : '';
+    const imageType = (req.body && req.body.imageType != null) ? String(req.body.imageType).trim() : '';
+
+    if (!text && !imageUrl) {
+      return res.status(400).json({ error: 'Message ou image requis' });
+    }
+    if (imageUrl) {
+      try {
+        const u = new URL(imageUrl);
+        if (!/res\.cloudinary\.com$/i.test(u.hostname) && !/cloudinary\.com$/i.test(u.hostname)) {
+          return res.status(400).json({ error: 'URL image non autoris�e' });
+        }
+      } catch (_) {
+        return res.status(400).json({ error: 'URL image invalide' });
+      }
     }
 
-    const saved = await appendTeamMessageSerialized({ teamId, senderId: userId, message: text });
+    const saved = await appendTeamMessageSerialized({ teamId, senderId: userId, message: text || '', imageUrl: imageUrl || null, imagePublicId: imagePublicId || null, imageType: imageType || null });
     if (!saved || !saved.ok || !saved.data) {
       return res.status(500).json({ error: 'Erreur lors de l\'enregistrement du message' });
     }
 
-    // F6-D: diffusion uniquement aux membres de la room, après sauvegarde confirmée. Jamais global.
-    try { io.to('team:' + teamId).emit('team_message', saved.data); } catch (_) {}
+    // F6-D: diffusion uniquement aux membres de la room, apr�s sauvegarde confirm�e. Jamais global.
+    const enriched = enrichTeamMessageWithSender(saved.data);
+    try { io.to('team:' + teamId).emit('team_message', enriched); } catch (_) {}
 
-    return res.status(201).json({ message: 'Message envoyé', data: saved.data });
+    return res.status(201).json({ message: 'Message envoy�', data: enriched });
   } catch (error) {
     console.error('Post team message error:', error);
     return res.status(500).json({ error: 'Server error' });
@@ -4827,6 +4971,19 @@ app.post('/api/teams/:id/messages', authenticateToken, async (req, res) => {
 function readTeamMessagesFile() {
   const data = readJSONFile(TEAM_MESSAGES_FILE);
   return Array.isArray(data) ? data : [];
+}
+
+function enrichTeamMessageWithSender(m) {
+  if (!m || typeof m !== 'object') return m;
+  const out = Object.assign({}, m);
+  try {
+    const users = readJSONFile(USERS_FILE);
+    const u = Array.isArray(users) ? users.find((x) => Number(x.id) === Number(m.senderId)) : null;
+    out.sender = u ? { prenom: u.prenom || null, nom: u.nom || null, avatarUrl: u.avatarUrl || u.avatar_url || null } : { prenom: null, nom: null, avatarUrl: null };
+  } catch (_) {
+    out.sender = { prenom: null, nom: null, avatarUrl: null };
+  }
+  return out;
 }
 
 function findTeamById(teamIdInput) {
@@ -4895,7 +5052,10 @@ function appendTeamMessageSerialized(entry) {
         id,
         teamId: Number(entry.teamId),
         senderId: Number(entry.senderId),
-        message: String(entry.message),
+        message: String(entry.message || ''),
+        imageUrl: entry.imageUrl || null,
+        imagePublicId: entry.imagePublicId || null,
+        imageType: entry.imageType || null,
         createdAt: new Date().toISOString(),
       };
       messages.push(created);
@@ -5019,13 +5179,13 @@ async function tryFinalizeTeamPurchase(teamIdInput) {
   // Structure alignée sur POST /api/orders (champs additifs pour traçabilité, sans casser l'existant)
   const finalOrder = {
     id: finalOrderId,
-    transaction_id: `TEAM-${teamId}-${finalOrderId}`,
+    transaction_id: 'TEAM-' + teamId + '-' + finalOrderId,
     utilisateurId: creatorId, // créateur = unique bénéficiaire/propriétaire
     seller,
     articles: validatedItems,
     total,
     date: nowIso,
-    statut: 'payée', // contributions dÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¾ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â©jÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¾ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â  confirmÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¾ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¾Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬ÃƒÂ¢Ã¢â‚¬Å¾Ã‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Â ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â©es
+    statut: 'pay�e',
     statutVendeur: 'a_payer_vendeur',
     methodePaiement: 'team_contribution',
     numeroPaiement: creator.numero || creator.phone || '',
@@ -5076,25 +5236,25 @@ async function tryFinalizeTeamPurchase(teamIdInput) {
         sendFcmToToken(u.fcmToken,{title:"Objectif atteint",body:"L'objectif de l'équipe est atteint.",type:"team_goal_reached",data:{teamId:String(teamId)}}).catch(()=>{});
         // Notification persistante
         try {
-          await createNotification(u.id, 'team_goal_reached', 'Objectif atteint !', `L'objectif de l'équipe #${teamId} a été atteint.`, { teamId }, `team_goal_reached:${teamId}:${u.id}`);
+          await createNotification(u.id, 'team_goal_reached', 'Objectif atteint !', 'L\'objectif de l\'�quipe #' + teamId + ' a �t� atteint.', { teamId }, 'team_goal_reached:' + teamId + ':' + u.id);
         } catch (notifError) {
           console.error('Persistent notification error (team_goal_reached):', notifError && notifError.message ? notifError.message : 'error');
         }
       }
       if (!team.orderNotifiedAt) {
-        sendFcmToToken(u.fcmToken,{title:"Commande créée",body:`Commande #${finalOrderId} créée pour votre équipe.`,type:"team_order_created",data:{teamId:String(teamId),orderId:String(finalOrderId)}}).catch(()=>{});
+        sendFcmToToken(u.fcmToken,{title:'Commande cr��e',body:'Commande #' + finalOrderId + ' cr��e pour votre �quipe.',type:'team_order_created',data:{teamId:String(teamId),orderId:String(finalOrderId)}}).catch(()=>{});
         // Notification persistante
         try {
-          await createNotification(u.id, 'team_order_created', 'Commande créée', `La commande #${finalOrderId} a été créée pour votre équipe #${teamId}.`, { teamId, orderId: finalOrderId }, `team_order_created:${teamId}:${finalOrderId}:${u.id}`);
+          await createNotification(u.id, 'team_order_created', 'Commande cr��e', 'La commande #' + finalOrderId + ' a �t� cr��e pour votre �quipe #' + teamId + '.', { teamId, orderId: finalOrderId }, 'team_order_created:' + teamId + ':' + finalOrderId + ':' + u.id);
         } catch (notifError) {
           console.error('Persistent notification error (team_order_created):', notifError && notifError.message ? notifError.message : 'error');
         }
         // compat existant (créateur / clients historiques)
         if (uid === parseInt(creatorId,10)) {
-          sendFcmToToken(u.fcmToken,{title:"Achat en équipe réussi",body:`Objectif atteint ! Votre commande #${finalOrderId} a été créée.`,type:"team_purchase_completed",data:{orderId:String(finalOrderId),teamId:String(teamId)}}).catch(()=>{});
+          sendFcmToToken(u.fcmToken,{title:'Achat en �quipe r�ussi',body:'Objectif atteint ! Votre commande #' + finalOrderId + ' a �t� cr��e.',type:'team_purchase_completed',data:{orderId:String(finalOrderId),teamId:String(teamId)}}).catch(()=>{});
           // Notification persistante pour le créateur
           try {
-            await createNotification(u.id, 'team_purchase_completed', 'Achat en équipe réussi !', `Objectif atteint ! Votre commande #${finalOrderId} a été créée pour l'équipe #${teamId}.`, { teamId, orderId: finalOrderId }, `team_purchase_completed:${teamId}:${finalOrderId}`);
+            await createNotification(u.id, 'team_purchase_completed', 'Achat en �quipe r�ussi !', 'Objectif atteint ! Votre commande #' + finalOrderId + ' a �t� cr��e pour l\'�quipe #' + teamId + '.', { teamId, orderId: finalOrderId }, 'team_purchase_completed:' + teamId + ':' + finalOrderId);
           } catch (notifError) {
             console.error('Persistent notification error (team_purchase_completed):', notifError && notifError.message ? notifError.message : 'error');
           }
@@ -5198,7 +5358,7 @@ app.post('/api/teams/:id/contributions/init', authenticateToken, async (req, res
 
     const users = readJSONFile(USERS_FILE);
     const user = users.find((u) => parseInt(u.id, 10) === participantId);
-    const customerName = (user && (user.nom || user.name || user.username)) || `Participant ${participantId}`;
+    const customerName = (user && (user.nom || user.name || user.username)) || 'Participant ' + participantId;
     const rawPhone = (user && (user.numero || user.phone || user.telephone)) || (req.body.phone || '');
     const phone = String(rawPhone).trim();
 
@@ -5240,7 +5400,7 @@ app.post('/api/teams/:id/contributions/init', authenticateToken, async (req, res
     allPayments.push(reservation);
     writeJSONFile(TEAM_PAYMENTS_FILE, allPayments);
 
-    const description = `Cotisation équipe ${teamId} - paiement ${paymentId}`;
+    const description = 'Cotisation �quipe ' + teamId + ' - paiement ' + paymentId;
     const metadata = {
       payment_type: 'team_contribution',
       team_id: String(teamId),
@@ -5255,7 +5415,7 @@ app.post('/api/teams/:id/contributions/init', authenticateToken, async (req, res
       description,
       customer: {
         name: customerName,
-        phone: phone.startsWith('+') ? phone : (phone ? `+225${phone}` : ''),
+        phone: phone.startsWith('+') ? phone : (phone ? '+225' + phone : ''),
       },
       metadata,
     };
@@ -5373,9 +5533,9 @@ app.post('/api/teams/:id/contributions/init', authenticateToken, async (req, res
             user.id,
             'team_contribution_initiated',
             'Contribution initiée',
-            `Votre contribution de ${amount.toLocaleString()} FCFA pour l'équipe #${teamId} est en attente de confirmation.`,
+            'Votre contribution de ' + amount.toLocaleString() + ' FCFA pour l\'�quipe #' + teamId + ' est en attente de confirmation.',
             { teamId, contributionId: paymentId, amount },
-            `team_contribution:${teamId}:${paymentId}:initiated`
+            'team_contribution:' + teamId + ':' + paymentId + ':initiated',
           );
         } catch (notifError) {
           console.error('Persistent notification error (team_contribution_initiated):', notifError && notifError.message ? notifError.message : 'error');
@@ -5579,7 +5739,7 @@ function tryFinalizePromotionSavingsPlan(planIdInput) {
       const confirmedRefs = payments.filter((p) => p && parseInt(p.planId, 10) === planId && p.paymentStatus === 'confirmed')
         .map((p) => ({ paymentId: p.paymentId, transactionReference: p.transactionReference, amount: p.amount }));
       arrOrdersRe.push({
-        id: finalOrderId, transaction_id: `SAVINGS-${planId}-${finalOrderId}`, utilisateurId: ownerId, seller,
+        id: finalOrderId, transaction_id: 'SAVINGS-' + planId + '-' + finalOrderId, utilisateurId: ownerId, seller,
         articles: validatedItems, total, date: nowIso, statut: 'payée', statutVendeur: 'a_payer_vendeur',
         methodePaiement: 'promotion_savings', numeroPaiement: owner.numero || owner.phone || '',
         nomCompte: owner.nom || owner.name || owner.username || '',
@@ -5603,22 +5763,22 @@ function tryFinalizePromotionSavingsPlan(planIdInput) {
               sendFcmToToken(owner.fcmToken,{title:"Objectif atteint",body:"Votre objectif d'épargne est atteint.",type:"savings_goal_reached",data:{planId:String(planId)}}).catch(()=>{});
               // Notification persistante
               try {
-                await createNotification(owner.id, 'savings_goal_reached', 'Objectif atteint !', `Votre objectif d'épargne #${planId} a été atteint.`, { planId }, `savings_goal_reached:${planId}`);
+                await createNotification(owner.id, 'savings_goal_reached', 'Objectif atteint !', 'Votre objectif d\'�pargne #' + planId + ' a �t� atteint.', { planId }, 'savings_goal_reached:' + planId);
               } catch (notifError) {
                 console.error('Persistent notification error (savings_goal_reached):', notifError && notifError.message ? notifError.message : 'error');
               }
             }
             if (!plan.orderNotifiedAt) {
-              sendFcmToToken(owner.fcmToken,{title:"Commande créée",body:`Commande #${finalOrderId} créée pour votre achat petit à petit.`,type:"savings_order_created",data:{planId:String(planId),orderId:String(finalOrderId)}}).catch(()=>{});
-              sendFcmToToken(owner.fcmToken,{title:"Achat petit a petit termine",body:`Objectif atteint ! Votre commande #${finalOrderId} a ete creee.`,type:"promotion_savings_completed",data:{orderId:String(finalOrderId),planId:String(planId)}}).catch(()=>{});
+              sendFcmToToken(owner.fcmToken,{title:'Commande cr��e',body:'Commande #' + finalOrderId + ' cr��e pour votre achat petit � petit.',type:'savings_order_created',data:{planId:String(planId),orderId:String(finalOrderId)}}).catch(()=>{});
+              sendFcmToToken(owner.fcmToken,{title:'Achat petit � petit termin�',body:'Objectif atteint ! Votre commande #' + finalOrderId + ' a �t� cr��e.',type:'promotion_savings_completed',data:{orderId:String(finalOrderId),planId:String(planId)}}).catch(()=>{});
               // Notifications persistantes
               try {
-                await createNotification(owner.id, 'savings_order_created', 'Commande créée', `La commande #${finalOrderId} a été créée pour votre achat petit à petit #${planId}.`, { planId, orderId: finalOrderId }, `savings_order_created:${planId}:${finalOrderId}`);
+                await createNotification(owner.id, 'savings_order_created', 'Commande cr��e', 'La commande #' + finalOrderId + ' a �t� cr��e pour votre achat petit � petit #' + planId + '.', { planId, orderId: finalOrderId }, 'savings_order_created:' + planId + ':' + finalOrderId);
               } catch (notifError) {
                 console.error('Persistent notification error (savings_order_created):', notifError && notifError.message ? notifError.message : 'error');
               }
               try {
-                await createNotification(owner.id, 'promotion_savings_completed', 'Achat petit à petit terminé !', `Objectif atteint ! Votre commande #${finalOrderId} a été créée pour votre achat petit à petit #${planId}.`, { planId, orderId: finalOrderId }, `promotion_savings_completed:${planId}:${finalOrderId}`);
+                await createNotification(owner.id, 'promotion_savings_completed', 'Achat petit � petit termin� !', 'Objectif atteint ! Votre commande #' + finalOrderId + ' a �t� cr��e pour votre achat petit � petit #' + planId + '.', { planId, orderId: finalOrderId }, 'promotion_savings_completed:' + planId + ':' + finalOrderId);
               } catch (notifError) {
                 console.error('Persistent notification error (promotion_savings_completed):', notifError && notifError.message ? notifError.message : 'error');
               }
@@ -5674,7 +5834,7 @@ app.post('/api/promotions/:promotionId/savings', authenticateToken, async (req, 
             // Notification persistante
             if (owner) {
               try {
-                await createNotification(owner.id, 'savings_plan_created', 'Objectif d\'épargne créé', `Votre objectif d'épargne pour "${promotion.name || 'promotion'}" a été créé.`, { planId: plan.planId, promotionId }, `savings_plan_created:${plan.planId}`);
+                await createNotification(owner.id, 'savings_plan_created', 'Objectif d\'?pargne cr??', 'Votre objectif d\'?pargne pour "' + (promotion.name || 'promotion') + '" a ?t? cr??.', { planId: plan.planId, promotionId }, 'savings_plan_created:' + plan.planId);
               } catch (notifError) {
                 console.error('Persistent notification error (savings_plan_created):', notifError && notifError.message ? notifError.message : 'error');
               }
@@ -5755,12 +5915,12 @@ app.post('/api/savings/:planId/contributions/init', authenticateToken, async (re
     if (!initRes || !initRes.ok) return res.status((initRes && initRes.status) || 500).json((initRes && initRes.body) || { error: 'Server error' });
 
     const { plan, user } = initRes;
-    const customerName = (user && (user.nom || user.name || user.username)) || `Utilisateur ${userId}`;
+    const customerName = (user && (user.nom || user.name || user.username)) || 'Utilisateur ' + userId;
     const rawPhone = (user && (user.numero || user.phone || user.telephone)) || (req.body && req.body.phone) || '';
     const phone = String(rawPhone || '').trim();
     const payload = {
-      amount: amountR, description: `Achat petit a petit promo ${plan.promotionId} - plan ${planId}`,
-      customer: { name: customerName, phone: phone.startsWith('+') ? phone : (phone ? `+225${phone}` : '') },
+      amount: amountR, description: 'Achat petit ? petit promo ' + plan.promotionId + ' - plan ' + planId,
+      customer: { name: customerName, phone: phone.startsWith('+') ? phone : (phone ? '+225' + phone : '') },
       metadata: { payment_type: 'promotion_savings_contribution', plan_id: String(planId), contribution_id: String(paymentId), user_id: String(userId), promotion_id: String(plan.promotionId) },
     };
     let response, data = null;
@@ -5808,9 +5968,9 @@ app.post('/api/savings/:planId/contributions/init', authenticateToken, async (re
             owner.id,
             'savings_contribution_initiated',
             'Versement initié',
-            `Votre versement de ${amountR.toLocaleString()} FCFA pour votre objectif d'épargne #${planId} est en attente de confirmation.`,
+            'Votre versement de ' + amountR.toLocaleString() + ' FCFA pour votre objectif d\'?pargne #' + planId + ' est en attente de confirmation.',
             { planId, contributionId: paymentId, amount: amountR },
-            `savings_contribution:${planId}:${paymentId}:initiated`
+            'savings_contribution:' + planId + ':' + paymentId + ':initiated',
           );
         } catch (notifError) {
           console.error('Persistent notification error (savings_contribution_initiated):', notifError && notifError.message ? notifError.message : 'error');
@@ -5834,7 +5994,7 @@ app.post('/api/savings/:planId/contributions/init', authenticateToken, async (re
 // ===== DJASSACI LIVRAISON → PHASE 1 : CANDIDATURE LIVREUR =====
 
 function generateLivreurApplicationId() {
-  return `livreur_app_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  return 'livreur_app_' + Date.now() + '_' + crypto.randomBytes(4).toString('hex');
 }
 
 // Signature Cloudinary sécurisée pour documents sensibles des livreurs
@@ -5846,14 +6006,14 @@ app.get('/api/cloudinary/signature', authenticateToken, (req, res) => {
       return res.status(400).json({ error: 'Dossier non autorisé' });
     }
     const timestamp = Math.round(Date.now() / 1000);
-    const publicId = `livreurs/${req.user.id}/${crypto.randomUUID()}`;
+    const publicId = 'livreurs/' + req.user.id + '/' + crypto.randomUUID();
     const params = {
       folder,
       public_id: publicId,
       timestamp,
       type: 'authenticated',
     };
-    const toSign = Object.keys(params).sort().map((k) => `${k}=${params[k]}`).join('&');
+    const toSign = Object.keys(params).sort().map((k) => k + '=' + params[k]).join('&');
     const signature = crypto.createHash('sha1').update(toSign + (process.env.CLOUDINARY_API_SECRET || '')).digest('hex');
     // Cloudinary official requires HMAC-SHA1 of params + secret appended? Actually signature = sha1(params + secret)
     res.json({
@@ -5884,7 +6044,7 @@ app.post('/api/livreurs/apply', authenticateToken, async (req, res) => {
     const required = ['nom', 'prenom', 'telephone', 'ville', 'commune', 'quartier', 'vehicleType', 'vehicleBrand', 'workZone'];
     for (const field of required) {
       if (!body[field] || String(body[field]).trim() === '') {
-        return res.status(400).json({ error: `Champ obligatoire manquant: ${field}` });
+        return res.status(400).json({ error: 'Champ obligatoire manquant: ' + field });
       }
     }
     if (!body.documents || !body.documents.identity || !body.documents.vehicle) {
@@ -5939,7 +6099,7 @@ app.post('/api/livreurs/apply', authenticateToken, async (req, res) => {
     applications.push(application);
     const ok = writeJSONFile(LIVREURS_FILE, applications);
     if (!ok) return res.status(500).json({ error: 'Erreur enregistrement candidature' });
-    try { createNotification(userId, 'livreur_application_submitted', 'Candidature envoyée', 'Votre demande pour devenir livreur DJASSACI a bien été reçue.', { applicationId: application.id }, `livreur_apply:${application.id}`); } catch (e) {}
+    try { createNotification(userId, 'livreur_application_submitted', 'Candidature envoy?e', 'Votre demande pour devenir livreur DJASSACI a bien ?t? re?ue.', { applicationId: application.id }, 'livreur_apply:' + application.id); } catch (e) {}
     res.status(201).json({ success: true, applicationId: application.id, status: application.status });
   } catch (e) {
     console.error('Erreur /api/livreurs/apply:', e && e.message ? e.message : e);
@@ -6134,8 +6294,8 @@ app.post('/api/admin/livreurs/applications/:id/approve', authenticateToken, requ
       return res.status(500).json({ error: 'Erreur enregistrement utilisateur' });
     }
 
-    try { createNotification(userId, 'livreur_application_approved', 'Candidature acceptée', 'Félicitations ! Votre candidature a été acceptée et votre compte livreur est activé.', { applicationId: apps[idx].id }, `livreur_approve:${apps[idx].id}`); } catch (e) {}
-    try { createNotification(userId, 'livreur_activated', 'Compte livreur activé', 'Votre compte livreur DJASSACI est maintenant activé.', { applicationId: apps[idx].id }, `livreur_activate:${apps[idx].id}`); } catch (e) {}
+    try { createNotification(userId, 'livreur_application_approved', 'Candidature accept?e', 'F?licitations ! Votre candidature a ?t? accept?e et votre compte livreur est activ?.', { applicationId: apps[idx].id }, 'livreur_approve:' + apps[idx].id); } catch (e) {}
+    try { createNotification(userId, 'livreur_activated', 'Compte livreur activ?', 'Votre compte livreur DJASSACI est maintenant activ?.', { applicationId: apps[idx].id }, 'livreur_activate:' + apps[idx].id); } catch (e) {}
     res.json({ success: true, status: 'acceptee', isActive: true });
     return;
   } catch (e) {
@@ -6162,7 +6322,7 @@ app.post('/api/admin/livreurs/applications/:id/reject', authenticateToken, requi
     apps[idx].history.push({ action: 'rejected', at: now, by: req.user.id, reason });
     const ok = saveLivreurApplications(apps);
     if (!ok) return res.status(500).json({ error: 'Erreur enregistrement' });
-    try { createNotification(apps[idx].userId, 'livreur_application_rejected', 'Candidature refusée', `Votre candidature a été refusée: ${reason}`, { applicationId: apps[idx].id }, `livreur_reject:${apps[idx].id}`); } catch (e) {}
+    try { createNotification(apps[idx].userId, 'livreur_application_rejected', 'Candidature refus?e', 'Votre candidature a ?t? refus?e: ' + reason, { applicationId: apps[idx].id }, 'livreur_reject:' + apps[idx].id); } catch (e) {}
     res.json({ success: true, status: 'refusee' });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
@@ -6188,7 +6348,7 @@ app.post('/api/admin/livreurs/applications/:id/request-info', authenticateToken,
     apps[idx].history.push({ action: 'request_info', at: now, by: req.user.id, message });
     const ok = saveLivreurApplications(apps);
     if (!ok) return res.status(500).json({ error: 'Erreur enregistrement' });
-    try { createNotification(apps[idx].userId, 'livreur_application_info_requested', 'Informations complémentaires requises', message, { applicationId: apps[idx].id }, `livreur_info:${apps[idx].id}`); } catch (e) {}
+    try { createNotification(apps[idx].userId, 'livreur_application_info_requested', 'Informations compl?mentaires requises', message, { applicationId: apps[idx].id }, 'livreur_info:' + apps[idx].id); } catch (e) {}
     res.json({ success: true, status: 'infos_demandees' });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
@@ -6243,7 +6403,7 @@ app.post('/api/admin/livreurs/applications/:id/activate', authenticateToken, req
       return res.status(500).json({ error: 'Erreur enregistrement utilisateur' });
     }
 
-    try { createNotification(userId, 'livreur_activated', 'Compte livreur activé', 'Votre compte livreur DJASSACI est maintenant activé.', { applicationId: apps[idx].id }, `livreur_activate:${apps[idx].id}`); } catch (e) {}
+    try { createNotification(userId, 'livreur_activated', 'Compte livreur activ?', 'Votre compte livreur DJASSACI est maintenant activ?.', { applicationId: apps[idx].id }, 'livreur_activate:' + apps[idx].id); } catch (e) {}
 
     res.json({ success: true, isActive: true });
   } catch (e) {
@@ -6394,7 +6554,7 @@ app.post('/api/livraisons', authenticateToken, async (req, res) => {
     for (const f of required) {
       const val = f === 'buyerName' ? effectiveBuyerName : (f === 'buyerPhone' ? effectiveBuyerPhone : body[f]);
       if (val === undefined || val === null || String(val).trim() === '') {
-        return res.status(400).json({ error: `Champ obligatoire manquant: ${f}` });
+        return res.status(400).json({ error: 'Champ obligatoire manquant: ' + f });
       }
     }
     const plat = Number(body.pickupLatitude), plon = Number(body.pickupLongitude);
@@ -6419,12 +6579,12 @@ app.post('/api/livraisons', authenticateToken, async (req, res) => {
     if (!encrypted) return res.status(500).json({ error: 'Clé de chiffrement manquante ou invalide' });
     const users = readJSONFile(USERS_FILE);
     const seller = users.find((u) => u.id === req.user.id) || {};
-        const sellerName = `${seller.prenom || ''} ${seller.nom || ''}`.trim() || null;
+        const sellerName = ((seller.prenom || '') + ' ' + (seller.nom || '')).trim() || null;
     const sellerPhone = seller.numero || null;
     const now = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 24*60*60*1000).toISOString();
     const livraison = {
-      id: `livraison_${Date.now()}_${Math.random().toString(36).slice(2,8)}`,
+      id: 'livraison_' + Date.now() + '_' + Math.random().toString(36).slice(2,8),
       sellerId: req.user.id,
       buyerName: String(effectiveBuyerName).trim(),
       sellerName,
@@ -7066,7 +7226,7 @@ app.put('/api/livraisons/:id/pickup', authenticateToken, requireLivreur, async (
     all[idx].history = all[idx].history || [];
     all[idx].history.push({ action: 'picked_up', at: now, by: req.user.id });
     writeJSONFile(LIVRAISONS_FILE, all);
-    try { createNotification(all[idx].sellerId, 'livraison_picked_up', 'Colis récupéré', 'Le colis a été récupéré par le livreur.', { livraisonId: all[idx].id }, `livraison_pickup:${all[idx].id}`); } catch (e) {}
+    try { createNotification(all[idx].sellerId, 'livraison_picked_up', 'Colis r?cup?r?', 'Le colis a ?t? r?cup?r? par le livreur.', { livraisonId: all[idx].id }, 'livraison_pickup:' + all[idx].id); } catch (e) {}
     res.json({ success: true, status: 'recuperee' });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
@@ -7089,7 +7249,7 @@ app.put('/api/livraisons/:id/in-progress', authenticateToken, requireLivreur, as
     all[idx].history = all[idx].history || [];
     all[idx].history.push({ action: 'in_progress', at: now, by: req.user.id });
     writeJSONFile(LIVRAISONS_FILE, all);
-    try { createNotification(all[idx].sellerId, 'livraison_in_progress', 'Livraison en cours', 'La livraison est en cours.', { livraisonId: all[idx].id }, `livraison_progress:${all[idx].id}`); } catch (e) {}
+    try { createNotification(all[idx].sellerId, 'livraison_in_progress', 'Livraison en cours', 'La livraison est en cours.', { livraisonId: all[idx].id }, 'livraison_progress:' + all[idx].id); } catch (e) {}
     res.json({ success: true, status: 'en_cours' });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
@@ -7149,7 +7309,7 @@ app.put('/api/livraisons/:id/cancel', authenticateToken, async (req, res) => {
       writeJSONFile(LIVREURS_FILE, livreurs);
       writeJSONFile(LIVRAISONS_FILE, all);
       if (global.io) { global.io.emit('livraison_available', { livraisonId: all[idx].id }); }
-      try { createNotification(all[idx].sellerId, 'livraison_unassigned', 'Livreur indisponible', 'La mission a été remise en attente d’un livreur.', { livraisonId: all[idx].id }, `livraison_unassign:${all[idx].id}`); } catch (e) {}
+      try { createNotification(all[idx].sellerId, 'livraison_unassigned', 'Livreur indisponible', 'La mission a été remise en attente d’un livreur.', { livraisonId: all[idx].id }, 'livraison_unassign:' + all[idx].id); } catch (e) {}
       return res.json({ success: true, status: 'en_attente_livreur' });
     }
     if (isLivreur && ['recuperee','en_cours'].includes(all[idx].status)) {
@@ -7166,7 +7326,7 @@ app.put('/api/livraisons/:id/cancel', authenticateToken, async (req, res) => {
       const li = livreurs.findIndex((x) => String(x.id) === String(all[idx].assignedLivreurId) || String(x.userId) === String(all[idx].assignedLivreurId));
       if (li !== -1) { livreurs[li].isAvailable = true; writeJSONFile(LIVREURS_FILE, livreurs); }
     }
-    try { createNotification(all[idx].sellerId, 'livraison_cancelled', 'Livraison annulée', 'La livraison a été annulée.', { livraisonId: all[idx].id }, `livraison_cancel:${all[idx].id}`); } catch (e) {}
+    try { createNotification(all[idx].sellerId, 'livraison_cancelled', 'Livraison annulée', 'La livraison a été annulée.', { livraisonId: all[idx].id }, 'livraison_cancel:' + all[idx].id); } catch (e) {}
     res.json({ success: true, status: 'annulee' });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
@@ -7230,7 +7390,7 @@ app.post('/api/livraisons/:id/confirm-delivery', authenticateToken, requireLivre
     writeJSONFile(LIVRAISONS_FILE, all);
     const li = livreurs.findIndex((x) => x.id === l.id);
     if (li !== -1) { livreurs[li].isAvailable = true; writeJSONFile(LIVREURS_FILE, livreurs); }
-    try { createNotification(all[idx].sellerId, 'livraison_delivered', 'Livraison terminée', 'La livraison a été effectuée.', { livraisonId: all[idx].id }, `livraison_delivered:${all[idx].id}`); } catch (e) {}
+    try { createNotification(all[idx].sellerId, 'livraison_delivered', 'Livraison terminée', 'La livraison a été effectuée.', { livraisonId: all[idx].id }, 'livraison_delivered:' + all[idx].id); } catch (e) {}
     res.json({ success: true, status: 'livree' });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
@@ -7256,5 +7416,5 @@ app.get('/api/livraisons/:id/confirmation-code', authenticateToken, (req, res) =
 });
 
 server.listen(PORT, () => {
-  console.log(`✓ Djassa CI Backend Server running on port ${PORT}`);
+  console.log('Djassa CI Backend Server running on port ' + PORT);
 });
