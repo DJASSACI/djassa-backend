@@ -244,6 +244,42 @@ async function createNotification(userId, type, title, message, data = {}, sourc
   }
 }
 
+// ===== NOTIFICATIONS ADMINISTRATEUR (centralisées, Phase A) =====
+// Notifie tous les administrateurs (sauf l'acteur s'il est admin) en persistant
+// dans notifications.json + push FCM. Best-effort: ne bloque jamais l'opération métier.
+async function notifyAdmins({ actorId, type, title, message, data = {}, sourceEventId } = {}) {
+  try {
+    if (!type || !title || !message) return false;
+    const users = readJSONFile(USERS_FILE);
+    const arr = Array.isArray(users) ? users : [];
+    const actor = actorId != null ? arr.find((u) => parseInt(u.id, 10) === parseInt(actorId, 10)) : null;
+    const actorRole = actor ? (actor.role || 'user') : null;
+    // Les actions des administrateurs ne déclenchent pas de notifications admin.
+    if (actor && actor.role === 'admin') return false;
+    const admins = arr.filter((u) => u && u.role === 'admin' && parseInt(u.id, 10) !== parseInt(actorId, 10));
+    if (admins.length === 0) return false;
+    const payload = Object.assign({}, data, {
+      actorId: actorId != null ? parseInt(actorId, 10) : null,
+      actorRole,
+      eventType: type,
+    });
+    let anyCreated = false;
+    for (const admin of admins) {
+      try {
+        const created = await createNotification(admin.id, type, title, message, payload, sourceEventId);
+        if (created) anyCreated = true;
+      } catch (_) {}
+    }
+    try {
+      const targets = admins.map((a) => ({ id: a.id, fcmToken: a.fcmToken }));
+      await sendFcmToUsers(targets, { title, body: message, type, data: payload });
+    } catch (_) {}
+    return anyCreated;
+  } catch (_) {
+    return false;
+  }
+}
+
 const app = express();
 app.set('trust proxy', 1);
 const server = http.createServer(app);
@@ -436,6 +472,8 @@ const PASSWORD_RESULTS_FILE = path.join(JSON_STORAGE_DIR, 'password_resets.json'
 const NOTIFICATIONS_FILE = path.join(JSON_STORAGE_DIR, 'notifications.json');
 const LIVRAISONS_FILE = path.join(JSON_STORAGE_DIR, 'livraisons.json');
 const LIVREURS_FILE = path.join(JSON_STORAGE_DIR, 'livreurs.json');
+const LIVREUR_COMMISSIONS_FILE = path.join(JSON_STORAGE_DIR, 'livreur_commissions.json');
+const LIVREUR_COMMISSION_PAYMENTS_FILE = path.join(JSON_STORAGE_DIR, 'livreur_commission_payments.json');
 const ensureJSONFilesDir = () => {
   try {
     if (JSON_STORAGE_DIR !== __dirname) {
@@ -640,9 +678,17 @@ const initializeData = () => {
   if (!fs.existsSync(LIVRAISONS_FILE)) {
     try { fs.writeFileSync(LIVRAISONS_FILE, JSON.stringify([], null, 2), 'utf8'); } catch (e) { console.error('Init LIVRAISONS_FILE error:', e && e.message ? e.message : e); }
   }
+  if (!fs.existsSync(LIVREUR_COMMISSIONS_FILE)) {
+    try { fs.writeFileSync(LIVREUR_COMMISSIONS_FILE, JSON.stringify([], null, 2), 'utf8'); } catch (e) { console.error('Init LIVREUR_COMMISSIONS_FILE error:', e && e.message ? e.message : e); }
+  }
+  if (!fs.existsSync(LIVREUR_COMMISSION_PAYMENTS_FILE)) {
+    try { fs.writeFileSync(LIVREUR_COMMISSION_PAYMENTS_FILE, JSON.stringify([], null, 2), 'utf8'); } catch (e) { console.error('Init LIVREUR_COMMISSION_PAYMENTS_FILE error:', e && e.message ? e.message : e); }
+  }
 };
 
 initializeData();
+// R2: réconciliation des réservations de commissions au démarrage (best-effort).
+try { reconcileLivreurCommissions(); } catch (_) {}
 
 // AUTH middleware
 const authenticateToken = (req, res, next) => {
@@ -982,6 +1028,8 @@ app.post('/api/auth/register', async (req, res) => {
     );
 
     const { password: _, ...userWithoutPassword } = newUser;
+
+    notifyAdmins({ actorId: newUser.id, type: 'admin_user_registered', title: 'Nouvel utilisateur inscrit', message: 'Un nouvel utilisateur vient de créer un compte sur DJASSACI.', data: { entityId: newUser.id }, sourceEventId: 'admin:user:' + newUser.id + ':registered' }).catch(() => {});
 
     res.status(201).json({
       message: 'Registration successful',
@@ -1653,6 +1701,8 @@ app.post('/api/products', authenticateToken, async (req, res) => {
     products.push(newProduct);
     writeJSONFile(PRODUCTS_FILE, products);
 
+    notifyAdmins({ actorId: req.user.id, type: 'admin_product_created', title: 'Nouveau produit publié', message: 'Un vendeur vient de publier un nouveau produit sur DJASSACI.', data: { entityId: newProduct.id }, sourceEventId: 'admin:product:' + newProduct.id + ':created' }).catch(() => {});
+
     // Notifier les abonnÃ©s du vendeur (nouveau produit), excluant le vendeur lui-mÃªme.
     const sellerId = String(req.user.id);
     const sellerShopName = user.boutiqueNom || `${user.prenom} ${user.nom}` || 'Boutique';
@@ -1776,6 +1826,7 @@ app.delete('/api/products/:id', authenticateToken, (req, res) => {
     if (req.user.role === 'admin') {
       logAdminEvent(req.user.id, 'admin.product_hidden', 'product', req.params.id, 'success', req.requestId);
     }
+    notifyAdmins({ actorId: req.user.id, type: 'admin_product_deleted', title: 'Produit supprimé', message: 'Un produit vient d\'être supprimé de DJASSACI.', data: { entityId: req.params.id }, sourceEventId: 'admin:product:' + req.params.id + ':deleted:' + req.user.id }).catch(() => {});
     res.json({ message: 'Produit supprimÃ© (cachÃ©)' });
   } catch (error) {
     console.error('Delete product error:', error);
@@ -2018,6 +2069,8 @@ app.post('/api/orders', authenticateToken, async (req, res) => {
     } catch (notifError) {
       console.error('Persistent notification error (order_created buyer):', notifError && notifError.message ? notifError.message : 'error');
     }
+
+    notifyAdmins({ actorId: req.user.id, type: 'admin_order_created', title: 'Nouvelle commande', message: 'Une nouvelle commande vient d\'être passée sur DJASSACI.', data: { entityId: newOrder.id }, sourceEventId: 'admin:order:' + newOrder.id + ':created' }).catch(() => {});
 
     res.status(201).json({
       message: 'Order placed successfully',
@@ -2822,9 +2875,76 @@ app.put('/api/notifications/read-all', authenticateToken, async (req, res) => {
       await writeJSONFile(NOTIFICATIONS_FILE, notifications);
     }
 
-    res.json({ message: 'Toutes les notifications marquÃ©es comme lues' });
+    res.json({ message: 'Toutes les notifications marquées comme lues' });
   } catch (error) {
     console.error('Mark all notifications read error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// ===== CENTRE DE NOTIFICATIONS ADMINISTRATEUR (Phase B) =====
+app.get('/api/admin/notifications', authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const userId = parseInt(req.user.id, 10);
+    const limit = Math.min(parseInt(req.query.limit, 10) || 50, 100);
+    const offset = parseInt(req.query.offset, 10) || 0;
+    const notifications = readJSONFile(NOTIFICATIONS_FILE);
+    const mine = notifications.filter((n) => parseInt(n.userId, 10) === userId);
+    const page = mine
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .slice(offset, offset + limit);
+    const unreadCount = mine.filter((n) => n.read === false).length;
+    res.json({ notifications: page, total: mine.length, unreadCount, limit, offset });
+  } catch (error) {
+    console.error('Get admin notifications error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+app.get('/api/admin/notifications/unread-count', authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const userId = parseInt(req.user.id, 10);
+    const notifications = readJSONFile(NOTIFICATIONS_FILE);
+    const unreadCount = notifications.filter((n) => parseInt(n.userId, 10) === userId && n.read === false).length;
+    res.json({ unreadCount });
+  } catch (error) {
+    console.error('Get admin unread count error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+app.put('/api/admin/notifications/read-all', authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const userId = parseInt(req.user.id, 10);
+    const notifications = readJSONFile(NOTIFICATIONS_FILE);
+    let modified = false;
+    for (let i = 0; i < notifications.length; i++) {
+      if (parseInt(notifications[i].userId, 10) === userId && notifications[i].read === false) {
+        notifications[i] = { ...notifications[i], read: true };
+        modified = true;
+      }
+    }
+    if (modified) await writeJSONFile(NOTIFICATIONS_FILE, notifications);
+    res.json({ message: 'Toutes les notifications marquées comme lues' });
+  } catch (error) {
+    console.error('Mark admin all notifications read error:', error);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+app.put('/api/admin/notifications/:id/read', authenticateToken, requireAdmin, async (req, res) => {
+  try {
+    const userId = parseInt(req.user.id, 10);
+    const notificationId = parseInt(req.params.id, 10);
+    if (!Number.isFinite(notificationId)) return res.status(400).json({ error: 'Identifiant invalide' });
+    const notifications = readJSONFile(NOTIFICATIONS_FILE);
+    const index = notifications.findIndex((n) => n.id === notificationId && parseInt(n.userId, 10) === userId);
+    if (index === -1) return res.status(404).json({ error: 'Notification introuvable' });
+    notifications[index] = { ...notifications[index], read: true };
+    await writeJSONFile(NOTIFICATIONS_FILE, notifications);
+    res.json({ message: 'Notification marquée comme lue', notification: notifications[index] });
+  } catch (error) {
+    console.error('Mark admin notification read error:', error);
     res.status(500).json({ error: 'Server error' });
   }
 });
@@ -2961,6 +3081,8 @@ app.post('/api/users/certification-info', authenticateToken, (req, res) => {
 
     data.push(newInfo);
     writeJSONFile(CERTIFICATION_INFO_FILE, data);
+
+    notifyAdmins({ actorId: userId, type: 'admin_certification_requested', title: 'Nouvelle demande de certification', message: 'Un vendeur vient de soumettre une demande de certification.', data: { entityId: newInfo.id }, sourceEventId: 'admin:certification:' + newInfo.id + ':requested' }).catch(() => {});
 
     res.status(201).json({ success: true, data: newInfo });
   } catch (error) {
@@ -3539,6 +3661,8 @@ app.post('/api/payment/geniuspay/webhook', async (req, res) => {
     dedupKey = `${event}:promotion_savings_contribution:${String(scid || 'unknown')}:${String(webhookReference || 'noref')}`;
   } else if (paymentType === 'seller_certification') {
     dedupKey = `${event}:seller_certification:${String(metadata.user_id || 'unknown')}:${String(webhookReference || 'noref')}`;
+  } else if (paymentType === 'livreur_commission') {
+    dedupKey = `${event}:livreur_commission:${String(metadata.commission_payment_id || 'unknown')}:${String(webhookReference || 'noref')}`;
   } else {
     dedupKey = `${event}:${paymentType || 'order'}:${orderId || metadata.user_id || 'unknown'}`;
   }
@@ -3571,7 +3695,82 @@ app.post('/api/payment/geniuspay/webhook', async (req, res) => {
     if (idx !== -1) events[idx] = record; else events.push(record);
     writeJSONFile(WEBHOOK_EVENTS_FILE, events);
 
-    // 0) Paiements des contributions Ã©quipe (PHASE D2) â†’ pas de commande finale ici
+    // 0) Paiements des commissions livreurs
+    if (paymentType === 'livreur_commission') {
+      const commissionPaymentId = metadata.commission_payment_id;
+      const isSuccess = event === 'payment.success';
+      const isFailure = event === 'payment.failed' || event === 'payment.failure' || event === 'payment.cancelled';
+      if (isSuccess || isFailure) {
+        const paymentsArr = readJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE);
+        const arr = Array.isArray(paymentsArr) ? paymentsArr : [];
+        const pIdx = arr.findIndex((p) => String(p.id) === String(commissionPaymentId));
+        if (pIdx !== -1) {
+          const payment = arr[pIdx];
+          if (payment.status !== 'confirmed' && payment.status !== 'failed') {
+            if (isSuccess) {
+              const webhookAmountRaw = body.data && (body.data.amount ?? body.data.paid_amount ?? (body.data.payment && body.data.payment.amount));
+              const webhookAmount = webhookAmountRaw != null ? Number(webhookAmountRaw) : null;
+              if (webhookAmount == null || webhookAmount === Number(payment.amount)) {
+                payment.status = 'confirmed';
+                payment.confirmedAt = new Date().toISOString();
+                const cs = readJSONFile(LIVREUR_COMMISSIONS_FILE);
+                const carr = Array.isArray(cs) ? cs : [];
+                carr.forEach((c) => {
+                  if (Array.isArray(payment.commissionIds) && payment.commissionIds.includes(c.id) && String(c.paymentId) === String(payment.id)) {
+                    c.status = 'payee';
+                    c.paidAt = new Date().toISOString();
+                  }
+                });
+                writeJSONFile(LIVREUR_COMMISSIONS_FILE, carr);
+              } else {
+                // R1: montant incorrect — ne confirmer ni libérer; signaler pour réconciliation.
+                payment.amountMismatch = true;
+                payment.webhookAmount = webhookAmount;
+                payment.needsReconciliation = true;
+                payment.reconciliationReason = 'amount_mismatch';
+                payment.flaggedAt = new Date().toISOString();
+                console.error('COMMISSION_RECONCILE: montant mismatch, commissions conservées réservées', payment.id, webhookAmount, payment.amount);
+              }
+            } else {
+              payment.status = 'failed';
+              const cs = readJSONFile(LIVREUR_COMMISSIONS_FILE);
+              const carr = Array.isArray(cs) ? cs : [];
+              carr.forEach((c) => {
+                if (String(c.paymentId) === String(payment.id) && c.status === 'reserve') {
+                  c.status = 'a_payer';
+                  c.paymentId = null;
+                }
+              });
+              writeJSONFile(LIVREUR_COMMISSIONS_FILE, carr);
+            }
+          }
+          arr[pIdx] = payment;
+          writeJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE, arr);
+          // Notifications admin (Phase A): best-effort, après sauvegarde.
+          try {
+            if (payment.status === 'confirmed') {
+              // Notification au livreur (persistante + FCM), dédupliquée par paymentId.
+              try {
+                await createNotification(payment.livreurUserId, 'commission_paid', 'Commission réglée avec succès !', 'Votre paiement de commission a été confirmé. Merci de votre confiance et bonne continuation avec DJASSACI !', { paymentId: payment.id, amount: payment.amount }, 'commission_paid:' + payment.id);
+              } catch (_) {}
+              try {
+                const targets = resolveFcmUsersByIds([payment.livreurUserId]);
+                sendFcmToUsers(targets, { title: 'Commission réglée avec succès !', body: 'Votre paiement de commission a été confirmé. Merci de votre confiance et bonne continuation avec DJASSACI !', type: 'commission_paid', data: { paymentId: String(payment.id), amount: String(payment.amount) } }).catch(() => {});
+              } catch (_) {}
+              notifyAdmins({ actorId: payment.livreurUserId, type: 'admin_commission_paid', title: 'Commission réglée', message: 'Un livreur a réglé ses commissions.', data: { entityId: payment.id }, sourceEventId: 'admin:commission_payment:' + payment.id + ':confirmed' }).catch(() => {});
+            } else if (payment.status === 'failed') {
+              notifyAdmins({ actorId: payment.livreurUserId, type: 'admin_commission_payment_failed', title: 'Paiement de commission échoué', message: 'Un paiement de commissions a échoué.', data: { entityId: payment.id }, sourceEventId: 'admin:commission_payment:' + payment.id + ':failed' }).catch(() => {});
+            }
+            if (payment.amountMismatch === true) {
+              notifyAdmins({ actorId: payment.livreurUserId, type: 'admin_payment_reconciliation', title: 'Paiement à vérifier', message: 'Un paiement nécessite une vérification dans votre espace administrateur.', data: { entityId: payment.id }, sourceEventId: 'admin:commission_payment:' + payment.id + ':amount_mismatch' }).catch(() => {});
+            }
+          } catch (_) {}
+        } else {
+          console.warn('Livreur commission webhook: paiement introuvable', commissionPaymentId);
+        }
+      }
+    }
+    // 0) Paiements des contributions équipe (PHASE D2) ? pas de commande finale ici
     if (paymentType === 'team_contribution') {
       const teamIdMeta = parseInt(metadata.team_id, 10);
       const participantIdMeta = parseInt(metadata.participant_id, 10);
@@ -3653,6 +3852,7 @@ app.post('/api/payment/geniuspay/webhook', async (req, res) => {
                   if (_creU && _creU.id !== _partU?.id) {
                     await createNotification(_creU.id, 'team_contribution_confirmed', 'Nouvelle contribution confirmÃ©e', `Une contribution de ${contribution.amount.toLocaleString()} FCFA a Ã©tÃ© confirmÃ©e dans votre Ã©quipe #${teamIdMeta}.`, { teamId: teamIdMeta, contributionId: contribution.paymentId || contributionIdMeta, amount: contribution.amount }, `team_contribution:${teamIdMeta}:${contribution.paymentId || contributionIdMeta}:confirmed:creator`);
                   }
+                  notifyAdmins({ actorId: participantIdMeta, type: 'admin_team_contribution', title: 'Contribution à une équipe', message: 'Une contribution à un achat en équipe vient d\'être confirmée.', data: { entityId: teamIdMeta }, sourceEventId: 'admin:team:' + teamIdMeta + ':contribution:' + (contribution.paymentId || contributionIdMeta) + ':confirmed' }).catch(() => {});
 
                   // Recalculer collectedAmount UNIQUEMENT depuis contributions confirmÃ©es (mÃ©moire, Ã©vite race lecture/Ã©criture async)
                   const confirmedSum = allPayments
@@ -3894,6 +4094,7 @@ await runPromotionSavingsSerialized(async () => {
           } catch (notifError) {
             console.error('Persistent notification error (payment_failed):', notifError && notifError.message ? notifError.message : 'error');
           }
+          notifyAdmins({ actorId: buyerId, type: 'admin_payment_failed', title: 'Paiement échoué', message: 'Un paiement n\'a pas abouti et nécessite une vérification.', data: { entityId: orderNumber }, sourceEventId: 'admin:payment:order:' + orderNumber + ':failed' }).catch(() => {});
         }
       }
     }
@@ -4453,6 +4654,8 @@ app.post('/api/teams', authenticateToken, async (req, res) => {
         }
       }
     } catch (_) {}
+
+    notifyAdmins({ actorId: creatorId, type: 'admin_team_created', title: 'Nouvelle équipe créée', message: 'Un nouvel achat en équipe vient d\'être créé sur DJASSACI.', data: { entityId: team.teamId }, sourceEventId: 'admin:team:' + team.teamId + ':created' }).catch(() => {});
 
     return res.status(201).json({ message: 'Ã‰quipe crÃ©Ã©e', team: buildTeamView(team) });
   } catch (error) {
@@ -6100,6 +6303,7 @@ app.post('/api/livreurs/apply', authenticateToken, async (req, res) => {
     const ok = writeJSONFile(LIVREURS_FILE, applications);
     if (!ok) return res.status(500).json({ error: 'Erreur enregistrement candidature' });
     try { createNotification(userId, 'livreur_application_submitted', 'Candidature envoy?e', 'Votre demande pour devenir livreur DJASSACI a bien ?t? re?ue.', { applicationId: application.id }, 'livreur_apply:' + application.id); } catch (e) {}
+        notifyAdmins({ actorId: userId, type: 'admin_livreur_application', title: 'Nouvelle candidature livreur', message: 'Un utilisateur vient de soumettre une candidature pour devenir livreur.', data: { entityId: application.id }, sourceEventId: 'admin:livreur_application:' + application.id + ':submitted' }).catch(() => {});
     res.status(201).json({ success: true, applicationId: application.id, status: application.status });
   } catch (e) {
     console.error('Erreur /api/livreurs/apply:', e && e.message ? e.message : e);
@@ -6510,6 +6714,98 @@ function attemptAssignLivreur(livraison) {
   return best ? { livreur: best, distance: bestDist } : null;
 }
 
+// ===== Attribution progressive par proximité (Phase 1) =====
+// Rondes de 5 livreurs les plus proches (GPS frais < 2 min), 90 s par ronde,
+// classement figé à l'initialisation. Dernier recours: diffusion à tous les
+// éligibles. État persistant sur la livraison, évaluation paresseuse (GET/accept).
+const OFFER_ROUND_SIZE = 5;
+const OFFER_ROUND_MS = 90 * 1000;
+const OFFER_FRESH_MS = 2 * 60 * 1000;
+
+function isLivreurEligibleForOffer(l) {
+  // Aligné sur les vérifications existantes (requireLivreur: status 'acceptee';
+  // accept: isApproved). Aucun code ne pose isApproved: accepter les deux formes.
+  const approved = !!l && (l.isApproved === true || l.status === 'acceptee');
+  return approved && l.isActive === true && l.isAvailable === true && l.suspended !== true && l.isSuspended !== true;
+}
+
+function hasFreshPosition(l, nowMs) {
+  if (l.latitude == null || l.longitude == null) return false;
+  if (!Number.isFinite(Number(l.latitude)) || !Number.isFinite(Number(l.longitude))) return false;
+  const t = l.updatedAt ? new Date(l.updatedAt).getTime() : 0;
+  return t > 0 && (nowMs - t) <= OFFER_FRESH_MS;
+}
+
+function rankLivreursByDistance(lv, livreurs, nowMs) {
+  const lat = Number(lv.pickupLatitude);
+  const lon = Number(lv.pickupLongitude);
+  if (lv.pickupLatitude == null || lv.pickupLongitude == null || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  const excluded = lv.lastUnassignedLivreurId != null ? String(lv.lastUnassignedLivreurId) : null;
+  return (Array.isArray(livreurs) ? livreurs : [])
+    .filter((l) => isLivreurEligibleForOffer(l) && hasFreshPosition(l, nowMs) && l.userId != null)
+    .filter((l) => excluded === null || String(l.userId) !== excluded)
+    .map((l) => ({ userId: l.userId, d: haversineKm(Number(l.latitude), Number(l.longitude), lat, lon) }))
+    .sort((a, b) => a.d - b.d)
+    .map((x) => x.userId);
+}
+
+// Avance éventuellement l'état de ronde. Retourne true si l'état a changé
+// (l'appelant doit persister). Ne notifie pas (voir notifyLivraisonsOffered).
+function ensureOfferState(lv, livreurs, nowMs) {
+  if (!lv || lv.status !== 'en_attente_livreur' || lv.assignedLivreurId) return false;
+  const ranked = rankLivreursByDistance(lv, livreurs, nowMs);
+  if (ranked === null) {
+    // GPS de ramassage absent: ancien fonctionnement (diffusion à tous).
+    if (lv.offerExhausted !== true) { lv.offerExhausted = true; return true; }
+    return false;
+  }
+  if (!Array.isArray(lv.offerRankedIds)) {
+    lv.offerRankedIds = ranked;
+    lv.offerRound = 0;
+    lv.offeredLivreurIds = ranked.slice(0, OFFER_ROUND_SIZE);
+    lv.offerStartedAt = new Date(nowMs).toISOString();
+    lv.offerRoundEndsAt = new Date(nowMs + OFFER_ROUND_MS).toISOString();
+    lv.offerExhausted = lv.offeredLivreurIds.length === 0;
+    return true;
+  }
+  if (lv.offerExhausted) return false;
+  const ends = lv.offerRoundEndsAt ? new Date(lv.offerRoundEndsAt).getTime() : 0;
+  if (ends && nowMs > ends) {
+    const next = (parseInt(lv.offerRound, 10) || 0) + 1;
+    const slice = lv.offerRankedIds.slice(next * OFFER_ROUND_SIZE, (next + 1) * OFFER_ROUND_SIZE);
+    lv.offerRound = next;
+    if (slice.length === 0) {
+      lv.offerExhausted = true;
+      lv.offeredLivreurIds = [];
+      return true;
+    }
+    lv.offeredLivreurIds = slice;
+    lv.offerStartedAt = new Date(nowMs).toISOString();
+    lv.offerRoundEndsAt = new Date(nowMs + OFFER_ROUND_MS).toISOString();
+    return true;
+  }
+  return false;
+}
+
+// Notifie (persistante + FCM) les livreurs nouvellement sollicités pour une ronde.
+// Dédupliqué par sourceEventId par (livraison, ronde, livreur). Best-effort.
+function notifyLivraisonsOffered(lv) {
+  try {
+    if (!lv || lv.offerExhausted || !Array.isArray(lv.offeredLivreurIds) || lv.offeredLivreurIds.length === 0) return;
+    const round = parseInt(lv.offerRound, 10) || 0;
+    const targets = resolveFcmUsersByIds(lv.offeredLivreurIds);
+    lv.offeredLivreurIds.forEach((uid) => {
+      try {
+        createNotification(uid, 'livraison_offered', 'Nouvelle livraison à proximité', 'Une livraison près de votre position est disponible. Acceptez-la rapidement !', { livraisonId: lv.id }, 'livraison_offer:' + lv.id + ':r' + round + ':' + uid).catch(() => {});
+      } catch (_) {}
+    });
+    try {
+      sendFcmToUsers(targets, { title: 'Nouvelle livraison à proximité', body: 'Une livraison près de votre position est disponible. Acceptez-la rapidement !', type: 'livraison_offered', data: { livraisonId: String(lv.id) } }).catch(() => {});
+    } catch (_) {}
+    try { if (global.io) { global.io.emit('livraison_available', { livraisonId: lv.id }); } } catch (_) {}
+  } catch (_) {}
+}
+
 // CrÃ©er une livraison
 app.post('/api/livraisons', authenticateToken, async (req, res) => {
   try {
@@ -6622,6 +6918,7 @@ app.post('/api/livraisons', authenticateToken, async (req, res) => {
     all.push(livraison);
     writeJSONFile(LIVRAISONS_FILE, all);
     try { createNotification(req.user.id, 'livraison_created', 'Livraison creee', 'Votre demande de livraison a ete creee et est en attente d un livreur.', { livraisonId: livraison.id }, 'livraison_created:' + livraison.id); } catch (e) {}
+    notifyAdmins({ actorId: req.user.id, type: 'admin_livraison_created', title: 'Nouvelle livraison', message: 'Une nouvelle demande de livraison vient d\'être créée.', data: { entityId: livraison.id }, sourceEventId: 'admin:livraison:' + livraison.id + ':created' }).catch(() => {});
     if (global.io) { global.io.emit('livraison_available', { livraisonId: livraison.id }); }
     res.status(201).json({ success: true, livraison });
   } catch (e) {
@@ -6674,7 +6971,18 @@ app.post('/api/livreurs/missions/:id/accept', authenticateToken, requireLivreur,
       if (all[idx].status !== 'en_attente_livreur' || all[idx].assignedLivreurId) { res.status(409).json({ error: 'Cette mission a deja ete attribuee a un autre livreur.' }); return; }
       const livreurs = readJSONFile(LIVREURS_FILE);
       const li = livreurs.findIndex((l) => l.userId === req.user.id);
-      if (li === -1 || !livreurs[li].isApproved || !livreurs[li].isActive || livreurs[li].isSuspended || !livreurs[li].isAvailable) { res.status(403).json({ error: 'Livreur non eligible' }); return; }
+      if (li === -1 || !(livreurs[li].isApproved === true || livreurs[li].status === 'acceptee') || !livreurs[li].isActive || livreurs[li].isSuspended || !livreurs[li].isAvailable) { res.status(403).json({ error: 'Livreur non eligible' }); return; }
+      // Attribution progressive: avancer/persister l'état de ronde puis vérifier
+      // que ce livreur est dans la ronde courante (ou diffusion de dernier recours).
+      const offerChanged = ensureOfferState(all[idx], livreurs, Date.now());
+      if (offerChanged) {
+        writeJSONFile(LIVRAISONS_FILE, all);
+        if (!all[idx].offerExhausted) notifyLivraisonsOffered(all[idx]);
+      }
+      if (!all[idx].offerExhausted) {
+        const ids = Array.isArray(all[idx].offeredLivreurIds) ? all[idx].offeredLivreurIds.map((x) => String(x)) : [];
+        if (!ids.includes(String(req.user.id))) { res.status(403).json({ error: 'Mission pas encore disponible pour vous' }); return; }
+      }
       const now = new Date().toISOString();
       all[idx].status = 'attribuee';
       all[idx].assignedLivreurId = req.user.id;
@@ -6797,43 +7105,65 @@ app.get('/api/livraisons/:id/location', authenticateToken, (req, res) => {
 });
 
 // Livreur: mes missions
-app.get('/api/livreurs/missions', authenticateToken, requireLivreur, (req, res) => {
+app.get('/api/livreurs/missions', authenticateToken, requireLivreur, async (req, res) => {
   try {
-    const livreurs = readJSONFile(LIVREURS_FILE);
-    const l = livreurs.find((x) => x.userId === req.user.id);
-    const all = readJSONFile(LIVRAISONS_FILE);
-    const sanitize = (lv) => ({
-      id: lv.id,
-      status: lv.status,
-      sellerName: lv.sellerName,
-      pickupAddress: lv.pickupAddress,
-      pickupLatitude: lv.pickupLatitude,
-      pickupLongitude: lv.pickupLongitude,
-      deliveryAddress: lv.deliveryAddress,
-      deliveryLatitude: lv.deliveryLatitude,
-      deliveryLongitude: lv.deliveryLongitude,
-      packageDescription: lv.packageDescription,
-      vehicleType: lv.vehicleType,
-      deliveryFee: lv.deliveryFee,
-      distance: lv.distance,
-      orderId: lv.orderId,
-      createdAt: lv.createdAt,
-      updatedAt: lv.updatedAt,
-    });
-    const canSeeAvailable = l && l.isActive === true && l.isAvailable === true && l.suspended !== true;
-    const available = canSeeAvailable
-      ? all.filter((lv) => lv.status === 'en_attente_livreur' && !lv.assignedLivreurId).map(sanitize)
-      : [];
-    const assigned = all
-      .filter((lv) => l && (String(lv.assignedLivreurId) === String(l.id) || String(lv.assignedLivreurId) === String(l.userId)))
-      .map((lv) => {
-        // Coordonnees utiles au livreur ayant accepte, sans exposer le code chiffre/hash.
-        const o = { ...lv };
-        delete o.confirmationCodeEncrypted;
-        delete o.confirmationCodeHash;
-        return o;
+    await withAssignmentLock(async () => {
+      const livreurs = readJSONFile(LIVREURS_FILE);
+      const l = livreurs.find((x) => x.userId === req.user.id);
+      const all = readJSONFile(LIVRAISONS_FILE);
+      const nowMs = Date.now();
+      let changed = false;
+      const newlyOffered = [];
+      for (const lv of all) {
+        if (lv.status !== 'en_attente_livreur' || lv.assignedLivreurId) continue;
+        const prevOffered = Array.isArray(lv.offeredLivreurIds) ? lv.offeredLivreurIds.join(',') : null;
+        if (ensureOfferState(lv, livreurs, nowMs)) {
+          changed = true;
+          const curOffered = Array.isArray(lv.offeredLivreurIds) ? lv.offeredLivreurIds.join(',') : null;
+          if (curOffered && curOffered !== prevOffered) newlyOffered.push(lv);
+        }
+      }
+      if (changed) writeJSONFile(LIVRAISONS_FILE, all);
+      newlyOffered.forEach((lv) => notifyLivraisonsOffered(lv));
+      const sanitize = (lv) => ({
+        id: lv.id,
+        status: lv.status,
+        sellerName: lv.sellerName,
+        pickupAddress: lv.pickupAddress,
+        pickupLatitude: lv.pickupLatitude,
+        pickupLongitude: lv.pickupLongitude,
+        deliveryAddress: lv.deliveryAddress,
+        deliveryLatitude: lv.deliveryLatitude,
+        deliveryLongitude: lv.deliveryLongitude,
+        packageDescription: lv.packageDescription,
+        vehicleType: lv.vehicleType,
+        deliveryFee: lv.deliveryFee,
+        distance: lv.distance,
+        orderId: lv.orderId,
+        createdAt: lv.createdAt,
+        updatedAt: lv.updatedAt,
       });
-    res.json({ missions: [...available, ...assigned] });
+      const canSeeAvailable = l && l.isActive === true && l.isAvailable === true && l.suspended !== true;
+      const myId = l ? String(l.userId) : String(req.user.id);
+      const inCurrentRound = (lv) => {
+        if (lv.offerExhausted === true) return true;
+        const ids = Array.isArray(lv.offeredLivreurIds) ? lv.offeredLivreurIds.map((x) => String(x)) : [];
+        return ids.includes(myId) || ids.includes(String(req.user.id));
+      };
+      const available = canSeeAvailable
+        ? all.filter((lv) => lv.status === 'en_attente_livreur' && !lv.assignedLivreurId && inCurrentRound(lv)).map(sanitize)
+        : [];
+      const assigned = all
+        .filter((lv) => l && (String(lv.assignedLivreurId) === String(l.id) || String(lv.assignedLivreurId) === String(l.userId)))
+        .map((lv) => {
+          // Coordonnees utiles au livreur ayant accepte, sans exposer le code chiffre/hash.
+          const o = { ...lv };
+          delete o.confirmationCodeEncrypted;
+          delete o.confirmationCodeHash;
+          return o;
+        });
+      res.json({ missions: [...available, ...assigned] });
+    });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
   }
@@ -7302,6 +7632,13 @@ app.put('/api/livraisons/:id/cancel', authenticateToken, async (req, res) => {
       all[idx].lastUnassignedLivreurNom = prevNom;
       all[idx].lastUnassignedReason = reason;
       all[idx].lastUnassignedAt = now;
+      // Attribution progressive: repartir d'un classement frais (ancien livreur exclu via lastUnassignedLivreurId).
+      delete all[idx].offerRound;
+      delete all[idx].offeredLivreurIds;
+      delete all[idx].offerStartedAt;
+      delete all[idx].offerRoundEndsAt;
+      delete all[idx].offerExhausted;
+      delete all[idx].offerRankedIds;
       all[idx].history = all[idx].history || [];
       all[idx].history.push({ action: 'unassigned_by_livreur', at: now, by: req.user.id, reason });
       const li = livreurs.findIndex((x) => x.id === l.id);
@@ -7327,6 +7664,7 @@ app.put('/api/livraisons/:id/cancel', authenticateToken, async (req, res) => {
       if (li !== -1) { livreurs[li].isAvailable = true; writeJSONFile(LIVREURS_FILE, livreurs); }
     }
     try { createNotification(all[idx].sellerId, 'livraison_cancelled', 'Livraison annulÃ©e', 'La livraison a Ã©tÃ© annulÃ©e.', { livraisonId: all[idx].id }, 'livraison_cancel:' + all[idx].id); } catch (e) {}
+    notifyAdmins({ actorId: req.user.id, type: 'admin_livraison_cancelled', title: 'Livraison annulée', message: 'Une livraison vient d\'être annulée.', data: { entityId: all[idx].id }, sourceEventId: 'admin:livraison:' + all[idx].id + ':cancelled:' + req.user.id }).catch(() => {});
     res.json({ success: true, status: 'annulee' });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
@@ -7388,6 +7726,33 @@ app.post('/api/livraisons/:id/confirm-delivery', authenticateToken, requireLivre
     all[idx].history = all[idx].history || [];
     all[idx].history.push({ action: 'delivered', at: nowIso, by: req.user.id });
     writeJSONFile(LIVRAISONS_FILE, all);
+    // Commission DJASSACI 10% (Phase 1): created once after successful validation.
+    try {
+      const lv = all[idx];
+      const fee = Number(lv.deliveryFee);
+      const feeValid = lv.deliveryFeeStatus === 'calcule' && isFinite(fee) && fee > 0;
+      if (feeValid) {
+        const commissions = readJSONFile(LIVREUR_COMMISSIONS_FILE);
+        const exists = Array.isArray(commissions) && commissions.some((c) => String(c.livraisonId) === String(lv.id));
+        if (!exists && Array.isArray(commissions)) {
+          commissions.push({
+            id: 'com_' + lv.id + '_' + req.user.id,
+            livraisonId: lv.id,
+            livreurUserId: req.user.id,
+            livreurId: lv.assignedLivreurId || l.id,
+            deliveryFee: fee,
+            rate: 0.1,
+            commissionAmount: Math.round(fee * 0.1),
+            status: 'a_payer',
+            createdAt: nowIso,
+            paidAt: null,
+            paymentId: null,
+          });
+          writeJSONFile(LIVREUR_COMMISSIONS_FILE, commissions);
+          notifyAdmins({ actorId: req.user.id, type: 'admin_commission_created', title: 'Nouvelle commission', message: 'Une nouvelle commission de livraison vient d\'être enregistrée.', data: { entityId: 'com_' + lv.id + '_' + req.user.id }, sourceEventId: 'admin:commission:com_' + lv.id + '_' + req.user.id + ':created' }).catch(() => {});
+        }
+      }
+    } catch (_) {}
     const li = livreurs.findIndex((x) => x.id === l.id);
     if (li !== -1) { livreurs[li].isAvailable = true; writeJSONFile(LIVREURS_FILE, livreurs); }
     try { createNotification(all[idx].sellerId, 'livraison_delivered', 'Livraison terminÃ©e', 'La livraison a Ã©tÃ© effectuÃ©e.', { livraisonId: all[idx].id }, 'livraison_delivered:' + all[idx].id); } catch (e) {}
@@ -7398,6 +7763,244 @@ app.post('/api/livraisons/:id/confirm-delivery', authenticateToken, requireLivre
 });
 
 // RÃ©cupÃ©rer le code de confirmation (vendeur propriÃ©taire)
+// ===== Commissions livreurs: expiration (R1) et réconciliation (R2) =====
+// TTL configurable (minutes). Défaut 24h. Aucune libération automatique:
+// aucun endpoint de statut GeniusPay n'existe dans le projet, donc un pending
+// expiré est seulement signalé pour réconciliation admin (règle: ne jamais
+// libérer sur simple dépassement de délai).
+const COMMISSION_PAYMENT_TTL_MS = (() => {
+  const m = parseInt(process.env.COMMISSION_PAYMENT_TTL_MINUTES || '1440', 10);
+  return (isFinite(m) && m > 0 ? m : 1440) * 60 * 1000;
+})();
+
+function flagStaleCommissionPayments(userIdFilter) {
+  try {
+    const payments = readJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE);
+    const arr = Array.isArray(payments) ? payments : null;
+    if (!arr) return 0;
+    const now = Date.now();
+    let changed = 0;
+    arr.forEach((p) => {
+      if (p.status !== 'pending') return;
+      if (userIdFilter != null && String(p.livreurUserId) !== String(userIdFilter)) return;
+      const created = p.createdAt ? new Date(p.createdAt).getTime() : 0;
+      if (!created || now - created < COMMISSION_PAYMENT_TTL_MS) return;
+      if (!p.needsReconciliation) {
+        p.needsReconciliation = true;
+        p.flaggedAt = new Date().toISOString();
+        p.reconciliationReason = 'pending_expired_unverified';
+        changed++;
+        console.error('COMMISSION_RECONCILE: pending expiré signalé pour réconciliation', p.id, 'livreur', p.livreurUserId);
+      }
+    });
+    if (changed > 0) writeJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE, arr);
+    return changed;
+  } catch (e) {
+    console.error('COMMISSION_RECONCILE: flagStale error', e && e.message ? e.message : e);
+    return 0;
+  }
+}
+
+function reconcileLivreurCommissions() {
+  try {
+    const payments = readJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE);
+    const parr = Array.isArray(payments) ? payments : [];
+    const commissions = readJSONFile(LIVREUR_COMMISSIONS_FILE);
+    const carr = Array.isArray(commissions) ? commissions : null;
+    if (!carr) return;
+    const byId = new Map();
+    parr.forEach((p) => byId.set(String(p.id), p));
+    let changed = 0;
+    const logAnomaly = (msg) => console.error('COMMISSION_RECONCILE:', msg);
+
+    // 1) Commissions réservées: valider le paiement associé.
+    carr.forEach((c) => {
+      if (c.status !== 'reserve') return;
+      const payment = c.paymentId != null ? byId.get(String(c.paymentId)) : null;
+      if (!payment) {
+        logAnomaly('commission reserve sans paiement, libération', c.id, c.paymentId);
+        c.status = 'a_payer'; c.paymentId = null; changed++;
+        return;
+      }
+      const inBatch = Array.isArray(payment.commissionIds) && payment.commissionIds.includes(c.id);
+      if (!inBatch) {
+        logAnomaly('commission reserve hors lot du paiement, libération', c.id, payment.id);
+        c.status = 'a_payer'; c.paymentId = null; changed++;
+        return;
+      }
+      if (payment.status === 'failed' || payment.status === 'cancelled') {
+        logAnomaly('commission reserve sur paiement terminal non confirmé, libération', c.id, payment.id);
+        c.status = 'a_payer'; c.paymentId = null; changed++;
+        return;
+      }
+      if (payment.status === 'confirmed') {
+        logAnomaly('commission encore reserve sur paiement confirmé, passage payee', c.id, payment.id);
+        c.status = 'payee'; c.paidAt = payment.confirmedAt || new Date().toISOString(); changed++;
+      }
+      // pending: réservation valide, conserver.
+    });
+
+    // 2) Paiements pending: garantir la réservation des commissions du lot
+    //    (répare un crash entre l'écriture du paiement et celle des réservations).
+    parr.forEach((p) => {
+      if (p.status !== 'pending' || !Array.isArray(p.commissionIds)) return;
+      p.commissionIds.forEach((cid) => {
+        const c = carr.find((x) => x.id === cid);
+        if (!c) return;
+        if (c.status === 'a_payer') {
+          logAnomaly('commission a_payer dans un lot pending, réservation appliquée', c.id, p.id);
+          c.status = 'reserve'; c.paymentId = p.id; changed++;
+        } else if (c.status === 'reserve' && String(c.paymentId) !== String(p.id)) {
+          logAnomaly('commission reserve par un autre paiement, aucune action', c.id, c.paymentId, p.id);
+        }
+      });
+    });
+
+    if (changed > 0) {
+      writeJSONFile(LIVREUR_COMMISSIONS_FILE, carr);
+      console.error('COMMISSION_RECONCILE: ' + changed + ' correction(s) appliquée(s) au démarrage');
+    }
+  } catch (e) {
+    console.error('COMMISSION_RECONCILE: reconcile error', e && e.message ? e.message : e);
+  }
+}
+
+// Livreur: mes commissions
+app.get('/api/livreurs/my-commissions', authenticateToken, requireLivreur, (req, res) => {
+  // R1: signaler les pending expirés (aucune libération automatique).
+  flagStaleCommissionPayments(req.user.id);
+  try {
+    const all = readJSONFile(LIVREUR_COMMISSIONS_FILE);
+    const items = (Array.isArray(all) ? all : []).filter((c) => String(c.livreurUserId) === String(req.user.id));
+    const totalCommissions = items.reduce((s, c) => s + Number(c.commissionAmount || 0), 0);
+    const totalPaid = items.filter((c) => c.status === 'payee').reduce((s, c) => s + Number(c.commissionAmount || 0), 0);
+    const dueItems = items.filter((c) => c.status === 'a_payer');
+    const reservedItems = items.filter((c) => c.status === 'reserve');
+    const totalDue = dueItems.reduce((s, c) => s + Number(c.commissionAmount || 0), 0);
+    const reservedTotal = reservedItems.reduce((s, c) => s + Number(c.commissionAmount || 0), 0);
+    const payments = readJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE);
+    const myPayments = (Array.isArray(payments) ? payments : []).filter((p) => String(p.livreurUserId) === String(req.user.id));
+    res.json({ success: true, commissions: items, payments: myPayments, totalCommissions, totalPaid, totalDue, dueCount: dueItems.length, reservedCount: reservedItems.length, reservedTotal });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Livreur: payer toutes ses commissions (paiement groupé GeniusPay)
+app.post('/api/livreurs/my-commissions/pay', authenticateToken, requireLivreur, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    // R1: signaler les pending expirés non vérifiés (aucune libération auto).
+    flagStaleCommissionPayments(userId);
+    const commissions = readJSONFile(LIVREUR_COMMISSIONS_FILE);
+    const allCommissions = Array.isArray(commissions) ? commissions : [];
+    // Refuser si un paiement pending existe déjà pour ce livreur
+    const payments = readJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE);
+    const allPayments = Array.isArray(payments) ? payments : [];
+    const hasPending = allPayments.some((p) => String(p.livreurUserId) === String(userId) && p.status === 'pending');
+    if (hasPending) return res.status(409).json({ error: 'Un paiement est déjà en cours' });
+    const due = allCommissions.filter((c) => String(c.livreurUserId) === String(userId) && c.status === 'a_payer');
+    const amount = due.reduce((s, c) => s + Number(c.commissionAmount || 0), 0);
+    if (!amount || amount <= 0) return res.status(400).json({ error: 'Aucune commission à régler' });
+    const paymentId = 'lcp_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    const commissionIds = due.map((c) => c.id);
+    // R2 (ordre sécurisé): 1) créer et persister le paiement pending.
+    const payment = {
+      id: paymentId,
+      livreurUserId: userId,
+      amount,
+      status: 'pending',
+      transactionRef: null,
+      commissionIds,
+      checkoutUrl: null,
+      createdAt: new Date().toISOString(),
+      confirmedAt: null,
+    };
+    allPayments.push(payment);
+    writeJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE, allPayments);
+    // 2) Réserver les commissions sélectionnées avec le même paymentId.
+    due.forEach((c) => {
+      const idx = allCommissions.findIndex((x) => x.id === c.id);
+      if (idx !== -1) { allCommissions[idx].status = 'reserve'; allCommissions[idx].paymentId = paymentId; }
+    });
+    writeJSONFile(LIVREUR_COMMISSIONS_FILE, allCommissions);
+    // Init GeniusPay
+    const payload = {
+      amount: amount,
+      description: 'Reglement commissions livreur DJASSACI',
+      customer: { name: (req.body && req.body.name) || 'Livreur', phone: (req.body && req.body.phone) || '' },
+      metadata: { payment_type: 'livreur_commission', commission_payment_id: paymentId, user_id: String(userId) },
+    };
+    let checkoutUrl = null; let reference = null;
+    try {
+      const resp = await fetch('https://geniuspay.ci/api/v1/merchant/payments', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': GENIUSPAY_API_KEY, 'X-API-Secret': GENIUSPAY_SECRET_KEY },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      checkoutUrl = data && data.data ? data.data.checkout_url : null;
+      reference = data && data.data ? data.data.reference : null;
+    } catch (_) {}
+    if (!checkoutUrl) {
+      // Échec certain de l'init: marquer le paiement failed et libérer son lot.
+      const ps = readJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE);
+      (Array.isArray(ps) ? ps : []).forEach((p) => {
+        if (String(p.id) === paymentId) { p.status = 'failed'; p.failedAt = new Date().toISOString(); p.failureReason = 'init_failed'; }
+      });
+      writeJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE, ps);
+      const cs = readJSONFile(LIVREUR_COMMISSIONS_FILE);
+      (Array.isArray(cs) ? cs : []).forEach((c) => {
+        if (String(c.paymentId) === paymentId && c.status === 'reserve') { c.status = 'a_payer'; c.paymentId = null; }
+      });
+      writeJSONFile(LIVREUR_COMMISSIONS_FILE, cs);
+      return res.status(502).json({ error: 'Initialisation du paiement échouée' });
+    }
+    // Succès init: compléter le paiement persistant (référence + checkout).
+    const ps2 = readJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE);
+    (Array.isArray(ps2) ? ps2 : []).forEach((p) => {
+      if (String(p.id) === paymentId) { p.transactionRef = reference; p.checkoutUrl = checkoutUrl; }
+    });
+    writeJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE, ps2);
+    return res.json({ success: true, paymentId, amount, checkout_url: checkoutUrl, reference, commissionIds });
+  } catch (e) {
+    return res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
+// Admin: toutes les commissions livreurs
+app.get('/api/admin/livreurs/commissions', authenticateToken, requireAdmin, (req, res) => {
+  flagStaleCommissionPayments(null);
+  try {
+    const all = readJSONFile(LIVREUR_COMMISSIONS_FILE);
+    const items = Array.isArray(all) ? all : [];
+    const totalCommissions = items.reduce((s, c) => s + Number(c.commissionAmount || 0), 0);
+    const totalPaid = items.filter((c) => c.status === 'payee').reduce((s, c) => s + Number(c.commissionAmount || 0), 0);
+    const totalDue = items.filter((c) => c.status === 'a_payer').reduce((s, c) => s + Number(c.commissionAmount || 0), 0);
+    const payments = readJSONFile(LIVREUR_COMMISSION_PAYMENTS_FILE);
+    const paymentItems = Array.isArray(payments) ? payments : [];
+    // Enrichissement identités livreurs (admin uniquement, aucun secret exposé).
+    const users = readJSONFile(USERS_FILE);
+    const userArr = Array.isArray(users) ? users : [];
+    const livreurIds = new Set();
+    items.forEach((c) => { if (c.livreurUserId != null) livreurIds.add(String(c.livreurUserId)); });
+    paymentItems.forEach((p) => { if (p.livreurUserId != null) livreurIds.add(String(p.livreurUserId)); });
+    const livreurs = Array.from(livreurIds).map((uid) => {
+      const u = userArr.find((x) => String(x.id) === uid);
+      return {
+        livreurUserId: uid,
+        prenom: u ? (u.prenom || null) : null,
+        nom: u ? (u.nom || null) : null,
+        telephone: u ? (u.numero || u.telephone || null) : null,
+        avatarUrl: u ? (u.avatarUrl || u.avatar_url || null) : null,
+      };
+    });
+    res.json({ success: true, commissions: items, payments: paymentItems, livreurs, totalCommissions, totalPaid, totalDue });
+  } catch (e) {
+    res.status(500).json({ error: 'Erreur serveur' });
+  }
+});
+
 app.get('/api/livraisons/:id/confirmation-code', authenticateToken, (req, res) => {
   try {
     const all = readJSONFile(LIVRAISONS_FILE);
