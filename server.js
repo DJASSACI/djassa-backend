@@ -6983,6 +6983,10 @@ app.post('/api/livreurs/missions/:id/accept', authenticateToken, requireLivreur,
         const ids = Array.isArray(all[idx].offeredLivreurIds) ? all[idx].offeredLivreurIds.map((x) => String(x)) : [];
         if (!ids.includes(String(req.user.id))) { res.status(403).json({ error: 'Mission pas encore disponible pour vous' }); return; }
       }
+      // Donnees anterieures a la regle: si l'ancien livreur etait parti avec un accord encore en place, l'invalider avant attribution (historique conserve).
+      if (all[idx].lastUnassignedLivreurId) {
+        resetNegotiatedFeeState(all[idx], new Date().toISOString(), all[idx].lastUnassignedLivreurId);
+      }
       const now = new Date().toISOString();
       all[idx].status = 'attribuee';
       all[idx].assignedLivreurId = req.user.id;
@@ -7334,6 +7338,68 @@ app.get('/api/livraisons/:id', authenticateToken, (req, res) => {
 
 // Statut: récupéré
 // Phase 5.4: accord sur les frais (proposition livreur / reponse vendeur)
+
+// Nouvelle regle: chaque livreur doit negocier ses propres frais. Quand le
+// livreur assigne part (desassignation ou refus de la proposition vendeur),
+// tout accord/proposition operationnel lie a ce livreur est invalide: les
+// propositions en attente passent a 'invalidated', l'historique complet est
+// conserve (evenement ci-dessous + feeProposals[] preserves), et le montant
+// repart du tarif automatique si calculable, sinon 'a_calculer' (ramassage
+// bloque jusqu'a un nouvel accord). Les livraisons au seul tarif automatique
+// (aucune negotiation) ne sont pas touchees. Retourne true si un reset a eu lieu.
+function resetNegotiatedFeeState(lv, nowIso, previousLivreurId) {
+  if (!lv) return false;
+  const at = nowIso || new Date().toISOString();
+  const proposals = Array.isArray(lv.feeProposals) ? lv.feeProposals : [];
+  const hasAgreement = lv.feeAgreedSource === 'livreur' || lv.feeAgreedSource === 'vendeur';
+  const hasPending = proposals.some((p) => p && p.status === 'pending');
+  const hasSellerProposal = lv.sellerProposedFee != null || lv.sellerFeeProposalStatus != null;
+  const activeStatus = ['pending', 'awaiting_seller', 'pending_seller_response', 'accepted', 'rejected'].includes(lv.feeProposalStatus);
+  const hasNegotiation = hasAgreement || hasPending || hasSellerProposal || activeStatus || lv.proposedFee != null;
+  if (!hasNegotiation) return false;
+  lv.history = lv.history || [];
+  lv.history.push({
+    action: 'fee_reset_on_livreur_change',
+    at,
+    previousLivreurId: previousLivreurId != null ? previousLivreurId : (lv.assignedLivreurId || null),
+    previousAmount: lv.deliveryFee != null ? lv.deliveryFee : (lv.sellerProposedFee != null ? lv.sellerProposedFee : (lv.proposedFee != null ? lv.proposedFee : null)),
+    previousSource: lv.feeAgreedSource || null,
+  });
+  proposals.forEach((p) => {
+    if (p && p.status === 'pending') {
+      p.status = 'invalidated';
+      p.invalidatedAt = at;
+      p.invalidatedReason = 'livreur_remplace';
+    }
+  });
+  let tariffFee = null;
+  try {
+    if (lv.vehicleType && lv.distance != null && isFinite(Number(lv.distance))) {
+      tariffFee = computeDeliveryFee(lv.vehicleType, Number(lv.distance));
+    }
+  } catch (_) { tariffFee = null; }
+  if (tariffFee != null && isFinite(tariffFee) && tariffFee > 0) {
+    lv.deliveryFee = tariffFee;
+    lv.deliveryFeeStatus = 'calcule';
+  } else {
+    lv.deliveryFee = null;
+    lv.deliveryFeeStatus = 'a_calculer';
+  }
+  delete lv.feeAgreedAt;
+  delete lv.feeAgreedBy;
+  delete lv.feeAgreedSource;
+  delete lv.proposedFee;
+  delete lv.proposedBy;
+  delete lv.proposalAt;
+  delete lv.sellerProposedFee;
+  delete lv.sellerFeeProposalBy;
+  delete lv.sellerFeeProposalAt;
+  delete lv.sellerFeeProposalStatus;
+  delete lv.sellerFeeRespondedAt;
+  lv.feeProposalCount = 0;
+  lv.feeProposalStatus = 'released';
+  return true;
+}
 app.post('/api/livraisons/:id/fee-proposal', authenticateToken, requireLivreur, async (req, res) => {
   try {
     await withAssignmentLock(async () => {
@@ -7397,6 +7463,10 @@ app.put('/api/livraisons/:id/fee-response', authenticateToken, async (req, res) 
       const now = new Date().toISOString();
       livraison.history = livraison.history || [];
       const livreurs = readJSONFile(LIVREURS_FILE);
+      // Defense: une proposition n'est actionnable que pour le livreur actuellement assigne.
+      const curLivreur = livreurs.find((x) => String(x.id) === String(livraison.assignedLivreurId) || String(x.userId) === String(livraison.assignedLivreurId));
+      const proposerOk = !!curLivreur && (String(proposal.by) === String(curLivreur.id) || String(proposal.by) === String(curLivreur.userId) || String(proposal.by) === String(livraison.assignedLivreurId));
+      if (!proposerOk) { res.status(409).json({ error: 'Proposition invalide: livreur remplace' }); return; }
       if (decision === 'accept') {
         proposal.status = 'accepted';
         proposal.respondedBy = req.user.id;
@@ -7522,6 +7592,8 @@ app.put('/api/livraisons/:id/seller-fee-response', authenticateToken, requireLiv
       livraison.feeProposalStatus = 'released';
       livraison.updatedAt = now;
       livraison.history.push({ action: 'seller_fee_rejected_released', at: now, by: req.user.id, amount: livraison.sellerProposedFee });
+      // Le prochain livreur repartira d'une negotiation neuve (historique conserve).
+      resetNegotiatedFeeState(livraison, now, releasedLivreurId);
       const li = livreurs.findIndex((x) => String(x.id) === String(l.id) || String(x.userId) === String(l.id));
       if (li !== -1) {
         const stillBusy = all.some((x, i2) => i2 !== idx && x && (String(x.assignedLivreurId) === String(livreurs[li].id) || String(x.assignedLivreurId) === String(livreurs[li].userId)) && ['attribuee', 'recuperee', 'en_cours'].includes(x.status));
@@ -7594,6 +7666,7 @@ app.put('/api/livraisons/:id/deliver', authenticateToken, requireLivreur, async 
 // Annulation
 app.put('/api/livraisons/:id/cancel', authenticateToken, async (req, res) => {
   try {
+    await withAssignmentLock(async () => {
     const all = readJSONFile(LIVRAISONS_FILE);
     const idx = all.findIndex((x) => x.id === req.params.id);
     if (idx === -1) return res.status(404).json({ error: 'Livraison introuvable' });
@@ -7624,6 +7697,8 @@ app.put('/api/livraisons/:id/cancel', authenticateToken, async (req, res) => {
         }
       } catch (_) { prevNom = null; }
       const reason = req.body?.reason || '';
+      // Nouvelle negociation obligatoire pour le prochain livreur: l'accord et les propositions de ce livreur sont invalides (historique conserve).
+      resetNegotiatedFeeState(all[idx], now, prevId);
       all[idx].status = 'en_attente_livreur';
       all[idx].assignedLivreurId = null;
       all[idx].assignedAt = null;
@@ -7666,6 +7741,7 @@ app.put('/api/livraisons/:id/cancel', authenticateToken, async (req, res) => {
     try { createNotification(all[idx].sellerId, 'livraison_cancelled', 'Livraison annulée', 'La livraison a été annulée.', { livraisonId: all[idx].id }, 'livraison_cancel:' + all[idx].id); } catch (e) {}
     notifyAdmins({ actorId: req.user.id, type: 'admin_livraison_cancelled', title: 'Livraison annul�e', message: 'Une livraison vient d\'�tre annul�e.', data: { entityId: all[idx].id }, sourceEventId: 'admin:livraison:' + all[idx].id + ':cancelled:' + req.user.id }).catch(() => {});
     res.json({ success: true, status: 'annulee' });
+    });
   } catch (e) {
     res.status(500).json({ error: 'Erreur serveur' });
   }
